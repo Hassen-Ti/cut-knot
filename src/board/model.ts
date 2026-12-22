@@ -37,6 +37,11 @@ export type BoardItem = {
    * silently overwritten by a Source rejoin until Sources change again.
    */
   forgeLocked?: boolean
+  /**
+   * Snapshot of inbound Source ids/cells/errors at the moment Forge locked
+   * this Golden. A mismatch means Sources changed and the lock must drop.
+   */
+  forgeLockKey?: string
 }
 
 export type Connector = {

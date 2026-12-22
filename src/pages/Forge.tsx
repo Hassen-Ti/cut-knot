@@ -6,9 +6,11 @@ import {
   KPI_H,
   KPI_W,
   MAX_SOURCES,
+  inboundSourceArrows,
   sourceCount,
   sourceDims,
   type BoardItem,
+  type Connector,
 } from '../board/model.ts'
 import { Footer, FORGE_TOOLS, Shell3, WhatIveDone } from '../components/Shell'
 import { engineDispatch } from '../engine/index.ts'
@@ -65,7 +67,7 @@ function cellsFromTable(headers: string[], rows: string[][]): string[][] {
 }
 
 export default function Forge() {
-  const { items, log, applyItems, applyCells, pushLog, tables } = useWorkspace()
+  const { items, log, applyItems, applyConnectors, applyCells, pushLog, tables } = useWorkspace()
   const forgeTables = tables()
 
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -189,7 +191,27 @@ export default function Forge() {
           kpiDenominator: result.kpi.denominator,
           kpiSkippedWarning: result.kpi.skippedWarning,
         }
-        applyItems([...getWorkspace().items, kpiItem])
+        const live = getWorkspace()
+        applyItems([...live.items, kpiItem])
+        const goldenId =
+          table.type === 'golden'
+            ? table.id
+            : live.items.find(
+                (item) =>
+                  item.type === 'golden' &&
+                  inboundSourceArrows(item.id, live.items, live.connectors).some(
+                    (source) => source.id === table.id,
+                  ),
+              )?.id
+        if (goldenId) {
+          const connector: Connector = {
+            id: allocId('c'),
+            type: 'connector',
+            fromId: goldenId,
+            toId: kpiItem.id,
+          }
+          applyConnectors([...getWorkspace().connectors, connector])
+        }
         pushLog(`KPI « ${result.kpi.title} » = ${result.kpi.measure}`)
       }
 
@@ -200,7 +222,7 @@ export default function Forge() {
       }
       return result
     },
-    [applyCells, applyItems, pushLog],
+    [applyCells, applyConnectors, applyItems, pushLog],
   )
 
   const runForge = useCallback(

@@ -14,6 +14,18 @@ function sourceHasData(source: BoardItem): boolean {
   return Boolean(source.cells && source.cells.length > 0 && !source.error)
 }
 
+/** Fingerprint of the Sources that feed a Golden — used to drop stale Forge locks. */
+export function goldenForgeLockKey(
+  goldenId: string,
+  items: BoardItem[],
+  connectors: Connector[],
+): string {
+  const inbound = inboundSourceArrows(goldenId, items, connectors)
+  return JSON.stringify(
+    inbound.map((source) => [source.id, source.cells ?? null, source.error ?? null, Boolean(source.stale)]),
+  )
+}
+
 function kpiSpecOf(item: BoardItem, cells: string[][] | undefined): KpiSpec | null {
   if (!item.kpiReady) {
     return defaultKpiSpec(cells)
@@ -84,13 +96,16 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     const dimsApercu = goldenDims('apercu', item.text)
     const dims = item.view === 'apercu' ? dimsApercu : dimsChip
 
-    // Forge-materialized Golden: keep cells; still refresh staleness/dims.
+    // Forge-materialized Golden: keep cells only while inbound Sources are unchanged.
     if (item.forgeLocked && item.cells && item.cells.length > 0 && !watchedStale) {
-      return {
-        ...item,
-        stale: false,
-        w: dims.w,
-        h: dims.h,
+      const key = goldenForgeLockKey(item.id, items, connectors)
+      if (item.forgeLockKey === key) {
+        return {
+          ...item,
+          stale: false,
+          w: dims.w,
+          h: dims.h,
+        }
       }
     }
 
@@ -102,6 +117,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         joinNote: undefined,
         orphanWarning: undefined,
         forgeLocked: undefined,
+        forgeLockKey: undefined,
         stale: Boolean(item.cells) || Boolean(item.stale),
         w: dims.w,
         h: dims.h,
@@ -117,6 +133,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         joinNote: undefined,
         orphanWarning: undefined,
         forgeLocked: undefined,
+        forgeLockKey: undefined,
         stale: watchedStale,
         w: dims.w,
         h: dims.h,
@@ -131,6 +148,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         joinNote: undefined,
         orphanWarning: `Impossible de joindre plus de 2 Sources (${inbound.length} connectées)`,
         forgeLocked: undefined,
+        forgeLockKey: undefined,
         stale: watchedStale,
         w: dims.w,
         h: dims.h,
@@ -150,6 +168,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       joinNote: joinAggregateLog(right.text, aggregatedRightRows),
       orphanWarning: joinOrphanLog(right.text, orphanRightRows),
       forgeLocked: undefined,
+      forgeLockKey: undefined,
       stale: watchedStale,
       w: joinDims.w,
       h: joinDims.h,
@@ -159,7 +178,12 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
   return goldens.map((item) => {
     if (item.type !== 'kpi') return item
     const golden = inboundGolden(item.id, goldens, connectors)
-    const cells = golden?.cells
+    if (!golden) {
+      // Keep an engine-computed measure until a Golden is wired.
+      if (item.kpiReady && item.measure) return item
+      return { ...item, measure: '—', kpiReady: item.kpiReady, kpiSkippedWarning: undefined }
+    }
+    const cells = golden.cells
     const spec = kpiSpecOf(item, cells)
     if (!spec) {
       return { ...item, measure: '—', kpiReady: item.kpiReady, kpiSkippedWarning: undefined }

@@ -1,7 +1,7 @@
 /** Shared workspace state — Board, Forge, Golden, and KPIs stay in sync. */
 
-import { recomputeBoard } from '../board/compute.ts'
-import type { BoardItem, Connector } from '../board/model.ts'
+import { goldenForgeLockKey, recomputeBoard } from '../board/compute.ts'
+import { inboundSourceArrows, type BoardItem, type Connector } from '../board/model.ts'
 
 export type TimelineEntry = {
   t: string
@@ -125,9 +125,11 @@ export function applyEngineCells(id: string, cells: string[][] | undefined) {
     applyWorkspaceItems(
       state.items.map((item) => {
         if (item.id === id) return { ...item, cells, error: undefined, stale: false }
-        // Source change invalidates Forge locks on Goldens that watch this source.
         if (item.type === 'golden' && item.forgeLocked) {
-          return { ...item, forgeLocked: undefined }
+          const watches = inboundSourceArrows(item.id, state.items, state.connectors).some(
+            (source) => source.id === id,
+          )
+          if (watches) return { ...item, forgeLocked: undefined, forgeLockKey: undefined }
         }
         return item
       }),
@@ -146,7 +148,12 @@ export function applyEngineCells(id: string, cells: string[][] | undefined) {
           }
         : item,
     )
-    const computed = recomputeBoard(next, state.connectors)
+    const locked = next.map((item) =>
+      item.id === id
+        ? { ...item, forgeLockKey: goldenForgeLockKey(id, next, state.connectors) }
+        : item,
+    )
+    const computed = recomputeBoard(locked, state.connectors)
     state = { ...state, items: computed }
     emit()
   }
