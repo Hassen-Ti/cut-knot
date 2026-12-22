@@ -1,0 +1,26 @@
+{
+  "name": "forge_sort",
+  "request": {
+    "op": "forge",
+    "cells": [
+      ["ID", "Km"],
+      ["C", "30"],
+      ["A", "10"],
+      ["B", "20"]
+    ],
+    "forge": {
+      "tool": "Sort",
+      "column": "Km",
+      "direction": "asc"
+    }
+  },
+  "expect": {
+    "ok": true,
+    "op": "forge",
+    "tool": "Sort",
+    "beforeRows": 3,
+    "afterRows": 3,
+    "firstDataId": "A",
+    "logIncludes": "Sorted Km"
+  }
+}

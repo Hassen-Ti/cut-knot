@@ -9,7 +9,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { Link } from 'react-router-dom'
-import { applyCsvToSource, markSourceAndGoldensStale, recomputeBoard } from '../board/compute.ts'
+import { applyCsvToSource, markSourceAndGoldensStale } from '../board/compute.ts'
 import {
   loadedCsvFromFile,
   pickCsvFile,
@@ -42,14 +42,15 @@ import { Footer, Shell3, WhatIveDone, type ToolName } from '../components/Shell'
 import { KPI_AGG_LABELS, KPI_AGGS, isKpiAgg, numericColumnNames, parseCsv } from '../csv/index.ts'
 import { AiProposal } from '../components/AiProposal'
 import type { AiAction } from '../ai/actions'
-import { executeAction } from '../ai/engine'
-
-const defaultTimeline = [
-  { t: '14:02', a: 'Start draft', state: 'done' as const },
-  { t: '14:08', a: 'Open Board', state: 'done' as const },
-]
-
-let nextId = 1
+import { engineDispatch } from '../engine/index.ts'
+import {
+  allocId,
+  applyWorkspaceConnectors,
+  applyWorkspaceItems,
+  getWorkspace,
+  setWorkspaceItemsRaw,
+} from '../workspace/store.ts'
+import { useWorkspace } from '../workspace/useWorkspace.ts'
 
 function Sparkline({ values, kind = 'spark' }: { values: number[]; kind?: 'spark' | 'bars' }) {
   const w = 140
@@ -110,7 +111,7 @@ function Sparkline({ values, kind = 'spark' }: { values: number[]; kind?: 'spark
 function makeSource(x: number, y: number, alt: boolean): BoardItem {
   const dims = sourceDims('chip', EMPTY_SOURCE_LABEL)
   return {
-    id: `s${nextId++}`,
+    id: allocId('s'),
     type: 'source',
     x: snap(x, alt),
     y: snap(y, alt),
@@ -124,7 +125,7 @@ function makeSource(x: number, y: number, alt: boolean): BoardItem {
 function makeGolden(x: number, y: number, alt: boolean): BoardItem {
   const dims = goldenDims('chip', 'last-mile')
   return {
-    id: `g${nextId++}`,
+    id: allocId('g'),
     type: 'golden',
     x: snap(x, alt),
     y: snap(y, alt),
@@ -137,7 +138,7 @@ function makeGolden(x: number, y: number, alt: boolean): BoardItem {
 
 function makeKpi(x: number, y: number, alt: boolean): BoardItem {
   return {
-    id: `k${nextId++}`,
+    id: allocId('k'),
     type: 'kpi',
     x: snap(x, alt),
     y: snap(y, alt),
@@ -151,11 +152,9 @@ function makeKpi(x: number, y: number, alt: boolean): BoardItem {
 }
 
 export default function Board() {
+  const { items, connectors, log, pushLog } = useWorkspace()
   const [tool, setTool] = useState<ToolName>('Select')
-  const [items, setItems] = useState<BoardItem[]>([])
-  const [connectors, setConnectors] = useState<Connector[]>([])
   const [selectedIds, setSelectedIds] = useState<string[]>([])
-  const [log, setLog] = useState(defaultTimeline)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
   const [connectorDraft, setConnectorDraft] = useState<string | null>(null)
@@ -195,52 +194,28 @@ export default function Board() {
   const marqueeRef = useRef(marquee)
   marqueeRef.current = marquee
 
-  const pushLog = useCallback((a: string) => {
-    const now = new Date()
-    const t = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
-    setLog((prev) => [{ t, a, state: 'done' as const }, ...prev].slice(0, 12))
+  /** Keep refs aligned with the store for synchronous harness / IPC callers. */
+  const syncRefsFromStore = useCallback(() => {
+    const snap = getWorkspace()
+    itemsRef.current = snap.items
+    connectorsRef.current = snap.connectors
   }, [])
 
-  const logNewJoinNotes = useCallback(
-    (prev: BoardItem[], next: BoardItem[]) => {
-      for (const item of next) {
-        if (item.type === 'golden') {
-          const before = prev.find((row) => row.id === item.id)
-          if (item.joinNote && before?.joinNote !== item.joinNote) {
-            pushLog(item.joinNote)
-          }
-          if (item.orphanWarning && before?.orphanWarning !== item.orphanWarning) {
-            pushLog(item.orphanWarning)
-          }
-        }
-        if (item.type === 'kpi') {
-          const before = prev.find((row) => row.id === item.id)
-          if (item.kpiSkippedWarning && before?.kpiSkippedWarning !== item.kpiSkippedWarning) {
-            pushLog(item.kpiSkippedWarning)
-          }
-        }
-      }
+  const applyItems = useCallback(
+    (next: BoardItem[]) => {
+      applyWorkspaceItems(next)
+      syncRefsFromStore()
     },
-    [pushLog],
+    [syncRefsFromStore],
   )
 
-  const applyItems = useCallback((next: BoardItem[]) => {
-    const prev = itemsRef.current
-    const computed = recomputeBoard(next, connectorsRef.current)
-    itemsRef.current = computed
-    setItems(computed)
-    logNewJoinNotes(prev, computed)
-  }, [logNewJoinNotes])
-
-  const applyConnectors = useCallback((next: Connector[]) => {
-    const prev = itemsRef.current
-    connectorsRef.current = next
-    setConnectors(next)
-    const computed = recomputeBoard(prev, next)
-    itemsRef.current = computed
-    setItems(computed)
-    logNewJoinNotes(prev, computed)
-  }, [logNewJoinNotes])
+  const applyConnectors = useCallback(
+    (next: Connector[]) => {
+      applyWorkspaceConnectors(next)
+      syncRefsFromStore()
+    },
+    [syncRefsFromStore],
+  )
 
   const applyCsv = useCallback(
     (id: string, loaded: LoadedCsv) => {
@@ -292,7 +267,7 @@ export default function Board() {
       if (!filePath) continue
       stops.push(
         api.watchFile(filePath, () => {
-          setItems((prev) => markSourceAndGoldensStale(prev, connectorsRef.current, sourceId))
+          applyItems(markSourceAndGoldensStale(itemsRef.current, connectorsRef.current, sourceId))
           pushLog('Fichier modifié')
         }),
       )
@@ -300,7 +275,7 @@ export default function Board() {
     return () => {
       for (const stop of stops) stop()
     }
-  }, [sourceWatchKey, pushLog])
+  }, [sourceWatchKey, pushLog, applyItems])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -361,8 +336,8 @@ export default function Board() {
     }
     const text = (editRef.current.textContent ?? '').trim() || '…'
     const id = editingId
-    setItems((prev) =>
-      prev.map((it) => {
+    setWorkspaceItemsRaw(
+      itemsRef.current.map((it) => {
         if (it.id !== id) return it
         if (it.type === 'source' && it.view !== 'apercu') {
           const dims = sourceDims('chip', text)
@@ -375,9 +350,10 @@ export default function Board() {
         return { ...it, text }
       }),
     )
+    syncRefsFromStore()
     setEditingId(null)
     pushLog(`Edited “${text.slice(0, 28)}”`)
-  }, [editingId, pushLog])
+  }, [editingId, pushLog, syncRefsFromStore])
 
   const handleAiQuery = useCallback(async (query: string, sourceId?: string) => {
     const api = window.cutknot?.ai
@@ -421,19 +397,22 @@ export default function Board() {
       return
     }
 
-    const beforeRows = Math.max(0, target.cells.length - 1)
     const otherSources = items.filter(
       (it) => it.type === 'source' && it.id !== target.id && it.cells && it.cells.length > 0,
     )
     const right = action.type === 'join' ? otherSources[0] : undefined
-    const result = executeAction(
-      {
-        cells: target.cells,
-        rightCells: right?.cells,
-        rightSourceName: right?.text,
-      },
+    const result = engineDispatch({
+      op: 'ai_action',
+      cells: target.cells,
+      rightCells: right?.cells,
+      rightSourceName: right?.text,
       action,
-    )
+    })
+    if (!result.ok || result.op !== 'ai_action') {
+      pushLog(result.log)
+      setAiProposal(null)
+      return
+    }
 
     let nextItems = items.map((item) =>
       item.id === target.id ? { ...item, cells: result.cells } : item,
@@ -455,7 +434,7 @@ export default function Board() {
     applyItems(nextItems)
     if (result.orphanLog) pushLog(result.orphanLog)
     pushLog(
-      `${result.log} (avant: ${beforeRows} lignes, après: ${Math.max(0, result.cells.length - 1)} lignes)`,
+      `${result.log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
     )
     setAiProposal(null)
   }, [aiProposal, items, pushLog, applyItems])
@@ -474,16 +453,20 @@ export default function Board() {
         availableColumns: target.cells[0] ?? [],
         targetSourceId: sourceId,
       })
-      // Apply synchronously for harness after state is set via refs path below
-      const beforeRows = Math.max(0, target.cells.length - 1)
       const otherSources = itemsRef.current.filter(
         (it) => it.type === 'source' && it.id !== sourceId && it.cells && it.cells.length > 0,
       )
       const right = action.type === 'join' ? otherSources[0] : undefined
-      const result = executeAction(
-        { cells: target.cells, rightCells: right?.cells, rightSourceName: right?.text },
+      const result = engineDispatch({
+        op: 'ai_action',
+        cells: target.cells,
+        rightCells: right?.cells,
+        rightSourceName: right?.text,
         action,
-      )
+      })
+      if (!result.ok || result.op !== 'ai_action') {
+        throw new Error(result.log)
+      }
       let nextItems = itemsRef.current.map((item) =>
         item.id === sourceId ? { ...item, cells: result.cells } : item,
       )
@@ -502,12 +485,12 @@ export default function Board() {
       applyItems(nextItems)
       if (result.orphanLog) pushLog(result.orphanLog)
       pushLog(
-        `${result.log} (avant: ${beforeRows} lignes, après: ${Math.max(0, result.cells.length - 1)} lignes)`,
+        `${result.log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
       )
       setAiProposal(null)
       return {
-        beforeRows,
-        afterRows: Math.max(0, result.cells.length - 1),
+        beforeRows: result.beforeRows,
+        afterRows: result.afterRows,
         log: result.log,
         measure: result.kpi?.measure,
       }
@@ -615,7 +598,7 @@ export default function Board() {
         return
       }
       if (connectorDraft === item.id) return
-      const id = `c${nextId++}`
+      const id = allocId('c')
       applyConnectors([...connectorsRef.current, { id, type: 'connector', fromId: connectorDraft, toId: item.id }])
       setConnectorDraft(null)
       setSelectedIds([id])
@@ -726,8 +709,8 @@ export default function Board() {
     const dy = (e.clientY - d.startY) / z
     if (Math.abs(e.clientX - d.startX) > 2 || Math.abs(e.clientY - d.startY) > 2) d.moved = true
     const disableSnap = e.altKey
-    setItems((prev) =>
-      prev.map((it) => {
+    setWorkspaceItemsRaw(
+      itemsRef.current.map((it) => {
         const o = d.origins[it.id]
         if (!o) return it
         return {
@@ -737,6 +720,7 @@ export default function Board() {
         }
       }),
     )
+    syncRefsFromStore()
   }
 
   const itemAtPoint = (clientX: number, clientY: number) => {
@@ -813,9 +797,12 @@ export default function Board() {
           if (!it || !isToggleable(it.type)) return
           const nextView: SourceView = it.view === 'apercu' ? 'chip' : 'apercu'
           const dims = it.type === 'golden' ? goldenDims(nextView, it.text) : sourceDims(nextView, it.text)
-          setItems((prev) =>
-            prev.map((row) => (row.id === it.id ? { ...row, view: nextView, w: dims.w, h: dims.h } : row)),
+          setWorkspaceItemsRaw(
+            itemsRef.current.map((row) =>
+              row.id === it.id ? { ...row, view: nextView, w: dims.w, h: dims.h } : row,
+            ),
           )
+          syncRefsFromStore()
           pushLog(nextView === 'apercu' ? `Aperçu « ${it.text} »` : `Chip « ${it.text} »`)
         }, 220)
       }
@@ -979,7 +966,10 @@ export default function Board() {
 
   useEffect(() => {
     window.__cutknotBoard = {
-      getState: () => ({ items: itemsRef.current, connectors: connectorsRef.current }),
+      getState: () => {
+        const snap = getWorkspace()
+        return { items: snap.items, connectors: snap.connectors }
+      },
       loadFromPath: async (id, filePath) => {
         const loaded = await readCsvFromPath(filePath)
         applyCsv(id, loaded)
@@ -1010,7 +1000,7 @@ export default function Board() {
         return item.id
       },
       connect: (fromId, toId) => {
-        const id = `c${nextId++}`
+        const id = allocId('c')
         applyConnectors([...connectorsRef.current, { id, type: 'connector', fromId, toId }])
         return id
       },

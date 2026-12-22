@@ -1,0 +1,26 @@
+{
+  "name": "ai_filter",
+  "request": {
+    "op": "ai_action",
+    "cells": [
+      ["ID", "Km"],
+      ["TRN001", "142"],
+      ["TRN002", "98"],
+      ["TRN003", "210"],
+      ["TRN004", "45"]
+    ],
+    "action": {
+      "type": "filter",
+      "column": "Km",
+      "operator": ">",
+      "value": 50
+    }
+  },
+  "expect": {
+    "ok": true,
+    "op": "ai_action",
+    "beforeRows": 4,
+    "afterRows": 3,
+    "logIncludes": "Filtered Km > 50"
+  }
+}

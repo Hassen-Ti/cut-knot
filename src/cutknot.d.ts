@@ -2,6 +2,7 @@ import type { AiAction } from './ai/actions'
 import type { CutKnotBridge } from './bridge'
 import type { BoardItem, Connector, SourceView } from './board/model'
 import type { KpiAgg } from './csv/kpi'
+import type { ForgeRequest } from './engine/types'
 
 export type CutKnotBoardTestApi = {
   getState: () => { items: BoardItem[]; connectors: Connector[] }
@@ -25,12 +26,23 @@ export type CutKnotBoardTestApi = {
   refuseSimulatedProposal: () => void
 }
 
+export type CutKnotForgeTestApi = {
+  listTables: () => Array<{ id: string; name: string; type: 'source' | 'golden'; rowCount: number }>
+  setActive: (id: string) => void
+  run: (
+    tableId: string,
+    forge: ForgeRequest,
+  ) => { beforeRows: number; afterRows: number; log: string; measure?: string }
+}
+
 declare global {
   interface Window {
     /** Secure desktop bridge. Defined only in the Electron renderer. */
     readonly cutknot?: CutKnotBridge
     /** Harness / smoke hook. Present on the Board route. */
     __cutknotBoard?: CutKnotBoardTestApi
+    /** Harness hook. Present on the Forge route. */
+    __cutknotForge?: CutKnotForgeTestApi
   }
 }
 

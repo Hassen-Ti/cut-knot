@@ -1,36 +1,76 @@
 import { Link } from 'react-router-dom'
 import { Footer, Shell3, WhatIveDone } from '../components/Shell'
+import { useWorkspace } from '../workspace/useWorkspace.ts'
+
 export default function Golden() {
+  const { items, log } = useWorkspace()
+  const golden = items.find((it) => it.type === 'golden' && it.cells && it.cells.length > 0)
+  const cells = golden?.cells ?? []
+  const headers = cells[0] ?? []
+  const rows = cells.slice(1)
+  const widItems = log.slice(0, 8).map((entry) => ({ t: entry.t, a: entry.a }))
+
   return (
     <Shell3
       center={
         <section className="panel">
           <div className="panel-title">Golden source</div>
           <div className="join-chips">
-            <span className="chip">tournées</span>
-            <span className="chip">coûts</span>
-            <span className="chip">zones</span>
+            {golden ? (
+              <span className="chip">{golden.text}</span>
+            ) : (
+              <span className="chip">Aucune Golden</span>
+            )}
           </div>
-          <div className="formula-bar"><span className="fx">fx</span><input defaultValue="=E2/D2" /></div>
           <div className="grid-wrap">
             <table className="sheet">
               <thead>
-                <tr><th className="corner" /><th>tournée_id</th><th>zone</th><th>km</th><th>coût</th><th>coût_par_km</th></tr>
+                <tr>
+                  <th className="corner" />
+                  {headers.map((h) => (
+                    <th key={h}>{h}</th>
+                  ))}
+                </tr>
               </thead>
               <tbody>
-                <tr><td className="rownum">1</td><td>TRN001</td><td>Nord</td><td>142</td><td>380</td><td className="selected">2.68</td></tr>
-                <tr><td className="rownum">2</td><td>TRN002</td><td>Sud</td><td>98</td><td>210</td><td>2.14</td></tr>
+                {rows.map((row, ri) => (
+                  <tr key={ri}>
+                    <td className="rownum">{ri + 1}</td>
+                    {headers.map((_, ci) => (
+                      <td key={ci}>{row[ci] ?? ''}</td>
+                    ))}
+                  </tr>
+                ))}
+                {rows.length === 0 && (
+                  <tr>
+                    <td className="rownum">—</td>
+                    <td colSpan={Math.max(1, headers.length)} style={{ color: 'var(--muted)', padding: 12 }}>
+                      Connectez des Sources sur le Board, ou transformez-les dans Forge
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
         </section>
       }
-      wid={<WhatIveDone scope="Golden source" day="Lun 13" items={[
-        { t: '14:12', a: 'Join with coûts' },
-        { t: '14:13', a: 'Join with zones' },
-        { t: '14:15', a: 'Data transformation' },
-      ]} />}
-      footer={<Footer placeholder="Aide-moi sur les jointures…" action={<Link className="btn primary" to="/kpi">Vers KPI</Link>} />}
+      wid={
+        <WhatIveDone
+          scope={golden?.text ?? 'Golden source'}
+          day="Board"
+          items={widItems}
+        />
+      }
+      footer={
+        <Footer
+          placeholder="Aide-moi sur les jointures…"
+          action={
+            <Link className="btn primary" to="/kpi">
+              Vers KPI
+            </Link>
+          }
+        />
+      }
     />
   )
 }

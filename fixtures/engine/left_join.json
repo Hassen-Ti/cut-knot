@@ -1,0 +1,26 @@
+{
+  "name": "left_join",
+  "request": {
+    "op": "left_join",
+    "left": [
+      ["ID_tournée", "Km"],
+      ["TRN001", "142"],
+      ["TRN002", "98"]
+    ],
+    "right": [
+      ["ID_tournée", "Montant"],
+      ["TRN001", "100"],
+      ["TRN099", "1"],
+      ["TRN099", "2"]
+    ],
+    "rightSourceName": "couts.csv"
+  },
+  "expect": {
+    "ok": true,
+    "op": "left_join",
+    "beforeRows": 2,
+    "afterRows": 2,
+    "orphanRightRows": 2,
+    "logIncludes": "2 sans correspondance"
+  }
+}

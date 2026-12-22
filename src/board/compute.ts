@@ -80,15 +80,28 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     if (item.type !== 'golden') return item
     const inbound = inboundSourceArrows(item.id, items, connectors).filter(sourceHasData)
     const watchedStale = inboundSourceArrows(item.id, items, connectors).some((source) => source.stale)
+    const dimsChip = goldenDims('chip', goldenChipLabel(item))
+    const dimsApercu = goldenDims('apercu', item.text)
+    const dims = item.view === 'apercu' ? dimsApercu : dimsChip
+
+    // Forge-materialized Golden: keep cells; still refresh staleness/dims.
+    if (item.forgeLocked && item.cells && item.cells.length > 0 && !watchedStale) {
+      return {
+        ...item,
+        stale: false,
+        w: dims.w,
+        h: dims.h,
+      }
+    }
 
     if (inbound.length === 0) {
-      const dims = item.view === 'apercu' ? goldenDims('apercu', item.text) : goldenDims('chip', item.text)
       return {
         ...item,
         cells: undefined,
         joinStatus: undefined,
         joinNote: undefined,
         orphanWarning: undefined,
+        forgeLocked: undefined,
         stale: Boolean(item.cells) || Boolean(item.stale),
         w: dims.w,
         h: dims.h,
@@ -97,14 +110,13 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
 
     if (inbound.length === 1) {
       const source = inbound[0]!
-      const dims =
-        item.view === 'apercu' ? goldenDims('apercu', item.text) : goldenDims('chip', goldenChipLabel(item))
       return {
         ...item,
         cells: source.cells,
         joinStatus: undefined,
         joinNote: undefined,
         orphanWarning: undefined,
+        forgeLocked: undefined,
         stale: watchedStale,
         w: dims.w,
         h: dims.h,
@@ -112,14 +124,13 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     }
 
     if (inbound.length > 2) {
-      const dims =
-        item.view === 'apercu' ? goldenDims('apercu', item.text) : goldenDims('chip', item.text)
       return {
         ...item,
         cells: undefined,
         joinStatus: undefined,
         joinNote: undefined,
         orphanWarning: `Impossible de joindre plus de 2 Sources (${inbound.length} connectées)`,
+        forgeLocked: undefined,
         stale: watchedStale,
         w: dims.w,
         h: dims.h,
@@ -131,16 +142,17 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     const { cells, key, aggregatedRightRows, orphanRightRows } = leftJoin(left.cells ?? [], right.cells ?? [])
     const joinStatus = key ? undefined : ('no-key' as const)
     const label = joinStatus === 'no-key' ? 'no join key' : item.text
-    const dims = item.view === 'apercu' ? goldenDims('apercu', item.text) : goldenDims('chip', label)
+    const joinDims = item.view === 'apercu' ? goldenDims('apercu', item.text) : goldenDims('chip', label)
     return {
       ...item,
       cells,
       joinStatus,
       joinNote: joinAggregateLog(right.text, aggregatedRightRows),
       orphanWarning: joinOrphanLog(right.text, orphanRightRows),
+      forgeLocked: undefined,
       stale: watchedStale,
-      w: dims.w,
-      h: dims.h,
+      w: joinDims.w,
+      h: joinDims.h,
     }
   })
 

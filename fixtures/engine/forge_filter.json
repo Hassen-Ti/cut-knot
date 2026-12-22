@@ -1,0 +1,24 @@
+{
+  "name": "forge_filter",
+  "request": {
+    "op": "forge",
+    "cells": [
+      ["Zone", "Km"],
+      ["Nord", "142"],
+      ["Sud", "98"],
+      ["Nord", "87"]
+    ],
+    "forge": {
+      "tool": "Filter",
+      "predicates": [{ "column": "Zone", "contains": "Nord" }]
+    }
+  },
+  "expect": {
+    "ok": true,
+    "op": "forge",
+    "tool": "Filter",
+    "beforeRows": 3,
+    "afterRows": 2,
+    "logIncludes": "3 → 2"
+  }
+}

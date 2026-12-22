@@ -1,0 +1,29 @@
+{
+  "name": "forge_if",
+  "request": {
+    "op": "forge",
+    "cells": [
+      ["Km"],
+      ["160"],
+      ["90"]
+    ],
+    "forge": {
+      "tool": "IF",
+      "condition": { "column": "Km", "operator": ">", "value": 150 },
+      "thenValue": "long",
+      "elseValue": "short",
+      "targetColumn": "Trajet"
+    }
+  },
+  "expect": {
+    "ok": true,
+    "op": "forge",
+    "tool": "IF",
+    "beforeRows": 2,
+    "afterRows": 2,
+    "headers": ["Km", "Trajet"],
+    "firstTrajet": "long",
+    "secondTrajet": "short",
+    "logIncludes": "IF Km > 150"
+  }
+}
