@@ -106,11 +106,11 @@ try {
   await page.evaluate((fx) => {
     const api = window.__cutknotBoard
     api.reset()
-    const s1 = api.createSource(96, 64)
-    const s2 = api.createSource(96, 300)
-    const g1 = api.createGolden(460, 160)
-    const k1 = api.createKpi(920, 72)
-    const ch1 = api.createChart(920, 320)
+    const s1 = api.createSource(120, 64)
+    const s2 = api.createSource(120, 300)
+    const g1 = api.createGolden(480, 160)
+    const k1 = api.createKpi(940, 56)
+    const ch1 = api.createChart(940, 330)
     api.loadFromText(s1, 'tournees.csv', fx.tournees)
     api.loadFromText(s2, 'couts.csv', fx.couts)
     api.setView(s1, 'apercu')

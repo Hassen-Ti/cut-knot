@@ -604,12 +604,12 @@ async function runLot2VisionShots(win: BrowserWindow) {
       const api = window.__cutknotBoard
       if (!api) throw new Error('board hook missing')
       api.reset()
-      // Clear floating tool dock (~70px) — zero overlap with Source cards
-      const s1 = api.createSource(96, 64)
-      const s2 = api.createSource(96, 300)
-      const g1 = api.createGolden(460, 160)
-      const k1 = api.createKpi(920, 72)
-      const ch1 = api.createChart(920, 320)
+      // Clear floating tool dock (~72px) — generous gap vs Source cards
+      const s1 = api.createSource(120, 64)
+      const s2 = api.createSource(120, 300)
+      const g1 = api.createGolden(480, 160)
+      const k1 = api.createKpi(940, 56)
+      const ch1 = api.createChart(940, 330)
       await api.loadFromPath(s1, ${JSON.stringify(tournees)})
       await api.loadFromPath(s2, ${JSON.stringify(couts)})
       api.setView(s1, 'apercu')

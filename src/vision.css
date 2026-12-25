@@ -425,11 +425,12 @@ body {
   color: #fff;
   border-radius: 10px;
   padding: 8px 10px;
-  max-width: 210px;
+  max-width: 200px;
   font-size: 12px;
   line-height: 1.35;
   box-shadow: 0 8px 20px rgba(15, 23, 42, 0.25);
   pointer-events: none;
+  z-index: 20;
 }
 .board-pinned-comment .author {
   color: #93c5fd;

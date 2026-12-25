@@ -774,6 +774,16 @@ table.sheet tr.filter-row th {
   z-index: 1;
   height: 36px;
 }
+/* Breathing room: first data row never sits under the sticky filter band */
+table.sheet.has-filter tbody tr:not(.virt-spacer):first-of-type td {
+  padding-top: 10px;
+  padding-bottom: 8px;
+}
+table.sheet.has-filter tbody::before {
+  content: '';
+  display: block;
+  height: 4px;
+}
 /* Keep corner cells stacked with their header row (avoid covering letter row) */
 table.sheet thead tr:first-child th.corner {
   position: sticky; top: 0; z-index: 4;
