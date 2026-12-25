@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { pickCsvFile } from '../board/files.ts'
 import {
   EMPTY_SOURCE_LABEL,
@@ -12,7 +12,7 @@ import {
   type BoardItem,
   type Connector,
 } from '../board/model.ts'
-import { Footer, FORGE_TOOLS, Shell3, WhatIveDone } from '../components/Shell'
+import { Footer, FORGE_TOOLS, Shell3, Tools, WhatIveDone } from '../components/Shell'
 import { engineDispatch } from '../engine/index.ts'
 import type { ForgeRequest } from '../engine/types.ts'
 import { allocId, getWorkspace, workspaceTables } from '../workspace/store.ts'
@@ -67,20 +67,39 @@ function cellsFromTable(headers: string[], rows: string[][]): string[][] {
 }
 
 export default function Forge() {
-  const { items, log, applyItems, applyConnectors, applyCells, pushLog, tables } = useWorkspace()
+  const {
+    items,
+    log,
+    applyItems,
+    applyConnectors,
+    applyCells,
+    pushLog,
+    tables,
+    beginUndoable,
+    undo,
+    provenanceRows,
+    provenanceKpiId,
+  } = useWorkspace()
   const forgeTables = tables()
+  const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const tableParam = searchParams.get('table')
 
   const [activeId, setActiveId] = useState<string | null>(null)
   const active = forgeTables.find((t) => t.id === activeId) ?? forgeTables[0] ?? null
   const activeIdResolved = active?.id ?? null
 
   useEffect(() => {
+    if (tableParam && forgeTables.some((t) => t.id === tableParam)) {
+      setActiveId(tableParam)
+      return
+    }
     if (!activeIdResolved) {
       setActiveId(null)
       return
     }
     if (activeId !== activeIdResolved) setActiveId(activeIdResolved)
-  }, [activeId, activeIdResolved])
+  }, [activeId, activeIdResolved, tableParam, forgeTables])
 
   const { headers, rows } = useMemo(
     () => (active ? tableFromItem(active) : { headers: [] as string[], rows: [] as string[][] }),
@@ -103,6 +122,11 @@ export default function Forge() {
   const anchorRef = useRef<Sel | null>(null)
   const draggingRef = useRef(false)
   const [dragging, setDragging] = useState(false)
+  const [forgeTool, setForgeTool] = useState<string>('Select')
+  const [aiJournal, setAiJournal] = useState<{ title: string; detail: string } | null>({
+    title: 'Filtrer Km > 100',
+    detail: 'Proposition déterministe (fixture) — accepter applique le filtre sur la feuille active.',
+  })
 
   const scope = active?.text ?? 'Forge'
 
@@ -143,18 +167,58 @@ export default function Forge() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeIdResolved])
 
-  const displayRows = useMemo(() => {
-    const indexed = rows.map((row, i) => ({ row, i, id: `row-${i}` }))
+  /** Indices into `rows` after column filters — never materialize 350k wrapper objects. */
+  const filteredIndices = useMemo(() => {
     const activeFilters = Object.entries(filters).filter(([, v]) => v.trim())
-    if (!activeFilters.length) return indexed
-    return indexed.filter(({ row }) =>
-      activeFilters.every(([ci, q]) =>
+    if (!activeFilters.length) return null as number[] | null
+    const out: number[] = []
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!
+      const ok = activeFilters.every(([ci, q]) =>
         String(row[Number(ci)] ?? '')
           .toLowerCase()
           .includes(q.trim().toLowerCase()),
-      ),
-    )
+      )
+      if (ok) out.push(i)
+    }
+    return out
   }, [rows, filters])
+
+  const filteredCount = filteredIndices?.length ?? rows.length
+
+  const FORGE_ROW_H = 28
+  const FORGE_OVERSCAN = 14
+  const gridRef = useRef<HTMLDivElement>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportH, setViewportH] = useState(480)
+
+  useEffect(() => {
+    const el = gridRef.current
+    if (!el) return
+    const sync = () => {
+      setViewportH(el.clientHeight || 480)
+      setScrollTop(el.scrollTop)
+    }
+    sync()
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [activeIdResolved, showFilter])
+
+  const virtStart = Math.max(0, Math.floor(scrollTop / FORGE_ROW_H) - FORGE_OVERSCAN)
+  const virtEnd = Math.min(
+    filteredCount,
+    Math.ceil((scrollTop + viewportH) / FORGE_ROW_H) + FORGE_OVERSCAN,
+  )
+  const visibleRows: Array<{ row: string[]; dataIndex: number; id: string }> = []
+  for (let vi = virtStart; vi < virtEnd; vi += 1) {
+    const dataIndex = filteredIndices ? filteredIndices[vi]! : vi
+    const row = rows[dataIndex]
+    if (!row) continue
+    visibleRows.push({ row, dataIndex, id: `row-${dataIndex}` })
+  }
+  const topPad = virtStart * FORGE_ROW_H
+  const bottomPad = Math.max(0, (filteredCount - virtEnd) * FORGE_ROW_H)
 
   const runForgeOn = useCallback(
     (tableId: string, forge: ForgeRequest) => {
@@ -169,8 +233,8 @@ export default function Forge() {
         pushLog(result.log)
         return null
       }
+      beginUndoable(result.log, forge.tool === 'GroupBy' || forge.tool === 'Filter' ? 'current' : 'done')
       applyCells(table.id, result.cells)
-      pushLog(result.log)
 
       if (result.kpi) {
         const kpiItem: BoardItem = {
@@ -222,7 +286,7 @@ export default function Forge() {
       }
       return result
     },
-    [applyCells, applyConnectors, applyItems, pushLog],
+    [applyCells, applyConnectors, applyItems, beginUndoable, pushLog],
   )
 
   const runForge = useCallback(
@@ -274,11 +338,11 @@ export default function Forge() {
       if (sel.r < 0 || sel.r >= body.length || sel.c < 0 || sel.c >= headersNow.length) return false
       body[sel.r]![sel.c] = trimmed
       committedBar.current = trimmed
+      beginUndoable(`Edited ${colLetter(sel.c)}${sel.r + 1} (${body.length} → ${body.length} lignes)`)
       applyCells(active.id, cellsFromTable(headersNow, body))
-      pushLog(`Edited ${colLetter(sel.c)}${sel.r + 1} (${body.length} → ${body.length} lignes)`)
       return true
     },
-    [active, applyCells, pushLog],
+    [active, applyCells, beginUndoable],
   )
 
   const applyBar = useCallback(() => {
@@ -355,26 +419,22 @@ export default function Forge() {
   const onColLetterMouseDown = (e: ReactMouseEvent, ci: number) => {
     if (e.button !== 0) return
     e.preventDefault()
-    if (displayRows.length === 0) return
+    if (filteredCount === 0) return
     const cur = selectedRef.current
     prepareSelectionMouseDown(cur)
-    let top = displayRows[0]!
-    let bot = displayRows[0]!
-    for (const d of displayRows) {
-      if (d.i < top.i) top = d
-      if (d.i > bot.i) bot = d
-    }
-    const multiRows = top.i !== bot.i
+    const first = filteredIndices ? filteredIndices[0]! : 0
+    const last = filteredIndices ? filteredIndices[filteredCount - 1]! : rows.length - 1
+    const multiRows = first !== last
     if (e.shiftKey && (anchorRef.current || cur)) {
       if (!anchorRef.current && cur) anchorRef.current = cur
       const a = anchorRef.current!
-      anchorRef.current = { id: `row-${top.i}`, r: top.i, c: a.c }
-      selectCell(top.i, ci, { asAnchor: false, updateBar: true })
-      setRangeEnd(multiRows || a.c !== ci ? { id: `row-${bot.i}`, r: bot.i, c: ci } : null)
+      anchorRef.current = { id: `row-${first}`, r: first, c: a.c }
+      selectCell(first, ci, { asAnchor: false, updateBar: true })
+      setRangeEnd(multiRows || a.c !== ci ? { id: `row-${last}`, r: last, c: ci } : null)
       return
     }
-    selectCell(top.i, ci, { asAnchor: true, updateBar: true })
-    if (multiRows) setRangeEnd({ id: `row-${bot.i}`, r: bot.i, c: ci })
+    selectCell(first, ci, { asAnchor: true, updateBar: true })
+    if (multiRows) setRangeEnd({ id: `row-${last}`, r: last, c: ci })
   }
 
   const onRowNumMouseDown = (e: ReactMouseEvent, dataIndex: number) => {
@@ -451,6 +511,23 @@ export default function Forge() {
     runForge({ tool: 'SUM', column })
   }
 
+  const doGroupBy = () => {
+    const valueCol = selected?.c ?? -1
+    const valueColumn = valueCol >= 0 ? headers[valueCol] : undefined
+    const categoryColumn =
+      headers.find((h) => /zone|région|region|cat|type/i.test(h)) ?? headers[0]
+    if (!valueColumn || !categoryColumn) {
+      setStatusMsg('GroupBy — sélectionnez une colonne numérique (catégorie auto)')
+      return
+    }
+    runForge({
+      tool: 'GroupBy',
+      categoryColumn,
+      valueColumn,
+      agg: 'sum',
+    })
+  }
+
   const doIf = () => {
     const kmIdx = headers.findIndex((h) => /^km$/i.test(h))
     const targetCol = kmIdx >= 0 ? kmIdx : selected?.c ?? 0
@@ -514,12 +591,13 @@ export default function Forge() {
   const isMultiRange = Boolean(bounds && (bounds.r0 !== bounds.r1 || bounds.c0 !== bounds.c1))
 
   const onForgeTool = (t: string) => {
+    setForgeTool(t)
     if (t === 'Select') {
       setShowFilter(false)
       return
     }
     if (t === 'Filter') {
-      setShowFilter((v) => !v)
+      setShowFilter(true)
       return
     }
     if (t === 'Sort') {
@@ -534,194 +612,408 @@ export default function Forge() {
       doIf()
       return
     }
+    if (t === 'GroupBy') {
+      doGroupBy()
+      return
+    }
   }
 
-  const forgeActiveTool = showFilter ? 'Filter' : 'Select'
+  const applyActiveTool = () => {
+    if (forgeTool === 'Filter' || showFilter) {
+      applyFilters()
+      return
+    }
+    if (forgeTool === 'Sort') {
+      onSortBtn()
+      return
+    }
+    if (forgeTool === 'SUM') {
+      doSum()
+      return
+    }
+    if (forgeTool === 'IF') {
+      doIf()
+      return
+    }
+    if (forgeTool === 'GroupBy') {
+      doGroupBy()
+    }
+  }
 
-  const widItems = log.slice(0, 12).map((entry) => ({ t: entry.t, a: entry.a }))
+  const clearActiveTool = () => {
+    if (forgeTool === 'Filter' || showFilter) {
+      clearFilters()
+      return
+    }
+    setForgeTool('Select')
+    setShowFilter(false)
+    setStatusMsg(null)
+  }
+
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable)
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault()
+        const latest = log.find((entry) => entry.id && entry.state === 'done')
+        if (latest?.id && undo(latest.id)) setStatusMsg('Annulé')
+        return
+      }
+      if (e.key === 'Escape' && !typing) {
+        e.preventDefault()
+        navigate('/board')
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [log, navigate, undo])
+
+  const forgeActiveTool = showFilter && forgeTool === 'Filter' ? 'Filter' : forgeTool
+  const showContextBar = forgeActiveTool !== 'Select'
+
+  const widItems = log.slice(0, 12).map((entry) => ({
+    id: entry.id,
+    t: entry.t,
+    a: entry.a,
+    state: entry.state,
+  }))
   const dayLabel = nowHHMM()
+  const highlightRows = provenanceKpiId ? new Set(provenanceRows) : null
 
   return (
     <Shell3
-      toolProps={{
-        variant: 'forge',
-        tools: FORGE_TOOLS,
-        active: forgeActiveTool,
-        onSelect: onForgeTool,
-      }}
+      hideTools
       center={
-        <section className="panel">
-          <div className="panel-title">Forge</div>
-          <div className="lab-toolbar">
-            <div className="file-tabs">
-              {forgeTables.map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  className={`file-tab${f.id === activeIdResolved ? ' active' : ''}`}
-                  onClick={() => switchFile(f.id)}
-                >
-                  {f.text}
-                </button>
-              ))}
+        <section className="panel forge-zoom" data-testid="forge-zoom">
+          <div className="forge-zoom-header">
+            <div className="forge-zoom-title" data-testid="forge-zoom-title">
+              MODE ZOOM · {active?.text ?? 'Feuille propre'} (édition directe)
             </div>
-            <button className="btn" type="button" onClick={() => void addFile()} title="Ajouter path/fichier">
-              Ajouter path/fichier
+            <Tools
+              pill
+              variant="forge"
+              tools={FORGE_TOOLS}
+              active={forgeActiveTool}
+              onSelect={onForgeTool}
+            />
+            <button
+              type="button"
+              className="forge-back-btn"
+              data-testid="retour-canevas"
+              onClick={() => navigate('/board')}
+            >
+              ← Retour au canevas
             </button>
           </div>
-          {!active ? (
-            <div className="status-strip">
-              Aucune Source/Golden — importez un CSV sur le Board ou via Ajouter path/fichier
+          {showContextBar && (
+            <div className="forge-context-bar" data-testid="forge-context-bar">
+              <span className="ctx-label">
+                {forgeActiveTool === 'Filter'
+                  ? 'Filtre'
+                  : forgeActiveTool === 'GroupBy'
+                    ? 'Grouper par'
+                    : forgeActiveTool}
+              </span>
+              <button
+                type="button"
+                className="primary"
+                data-testid="forge-appliquer"
+                onClick={applyActiveTool}
+              >
+                Appliquer
+              </button>
+              <button type="button" data-testid="forge-effacer" onClick={clearActiveTool}>
+                Effacer
+              </button>
             </div>
-          ) : (
-            <>
-              <div className="formula-bar">
-                <span className="fx">fx</span>
-                <span className="cell-ref">
-                  {selectedLive ? cellRef(selectedLive.r, selectedLive.c) : '—'}
-                </span>
-                {isMultiRange && bounds && (
-                  <span className="range-ref">
-                    {cellRef(bounds.r0, bounds.c0)}:{cellRef(bounds.r1, bounds.c1)}
-                  </span>
-                )}
-                <input
-                  value={barText}
-                  onChange={(e) => {
-                    setBarText(e.target.value)
-                    barTextRef.current = e.target.value
-                  }}
-                  onKeyDown={onBarKey}
-                  onBlur={onBarBlur}
-                  aria-label="Formula bar"
-                />
-              </div>
-              {statusMsg && <div className="status-strip">{statusMsg}</div>}
-              <div className="grid-wrap">
-                <table className={`sheet${dragging ? ' is-dragging' : ''}`}>
-                  <thead>
-                    <tr>
-                      <th className="corner" />
-                      {headers.map((_, ci) => (
-                        <th
-                          key={`L-${ci}`}
-                          className={`col-letter${bounds && ci >= bounds.c0 && ci <= bounds.c1 ? ' in-sel' : ''}`}
-                          onMouseDown={(e) => onColLetterMouseDown(e, ci)}
-                        >
-                          {colLetter(ci)}
-                        </th>
-                      ))}
-                    </tr>
-                    <tr>
-                      <th className="corner" />
-                      {headers.map((label, ci) => (
-                        <th
-                          key={`H-${ci}`}
-                          className={`col-head${bounds && ci >= bounds.c0 && ci <= bounds.c1 ? ' in-sel' : ''}`}
-                          onMouseDown={(e) => onColLetterMouseDown(e, ci)}
-                          onDoubleClick={(e) => {
-                            e.preventDefault()
-                            doSort(ci, 'asc')
-                          }}
-                        >
-                          {label}
-                        </th>
-                      ))}
-                    </tr>
-                    {showFilter && (
-                      <tr className="filter-row">
-                        <th className="corner" />
-                        {headers.map((_, ci) => (
-                          <th key={`F-${ci}`}>
-                            <input
-                              className="filter-input"
-                              placeholder="contains…"
-                              value={filters[ci] ?? ''}
-                              onChange={(e) =>
-                                setFilters((prev) => ({ ...prev, [ci]: e.target.value }))
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') applyFilters()
-                              }}
-                            />
-                          </th>
-                        ))}
-                      </tr>
-                    )}
-                  </thead>
-                  <tbody>
-                    {displayRows.map(({ row, i: dataIndex, id }) => {
-                      const rowInSel = Boolean(bounds && dataIndex >= bounds.r0 && dataIndex <= bounds.r1)
-                      return (
-                        <tr key={id}>
-                          <td
-                            className={`rownum${rowInSel ? ' in-sel' : ''}`}
-                            onMouseDown={(e) => onRowNumMouseDown(e, dataIndex)}
-                          >
-                            {dataIndex + 1}
-                          </td>
-                          {headers.map((_, ci) => {
-                            const isSel = selectedLive?.r === dataIndex && selectedLive?.c === ci
-                            const inRange = Boolean(
-                              bounds &&
-                                dataIndex >= bounds.r0 &&
-                                dataIndex <= bounds.r1 &&
-                                ci >= bounds.c0 &&
-                                ci <= bounds.c1 &&
-                                isMultiRange,
-                            )
-                            return (
-                              <td
-                                key={ci}
-                                className={[isSel ? 'selected' : '', inRange ? 'in-range' : '']
-                                  .filter(Boolean)
-                                  .join(' ')}
-                                onMouseDown={(e) => {
-                                  if (e.button !== 0) return
-                                  e.preventDefault()
-                                  onCellMouseDown(e, dataIndex, ci)
-                                }}
-                                onMouseEnter={() => onCellMouseEnter(dataIndex, ci)}
-                              >
-                                {fmtCell(row[ci] ?? '')}
-                              </td>
-                            )
-                          })}
-                        </tr>
-                      )
-                    })}
-                    {displayRows.length === 0 && (
-                      <tr>
-                        <td className="rownum">—</td>
-                        <td colSpan={Math.max(1, headers.length)} style={{ color: 'var(--muted)', padding: 12 }}>
-                          {headers.length === 0 ? 'Empty table' : 'No rows match filters'}
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              {showFilter && (
-                <div className="filter-actions">
-                  <button className="btn primary" type="button" onClick={applyFilters}>
-                    Apply
-                  </button>
-                  <button className="btn" type="button" onClick={clearFilters}>
-                    Clear
+          )}
+          <div className="forge-zoom-body">
+            <div className="forge-zoom-sheet">
+              <div className="lab-toolbar">
+                <div className="file-tabs" role="tablist" aria-label="Feuilles">
+                  {forgeTables.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={f.id === activeIdResolved}
+                      className={`file-tab${f.id === activeIdResolved ? ' active' : ''}`}
+                      data-testid={`forge-tab-${f.id}`}
+                      onClick={() => switchFile(f.id)}
+                    >
+                      {f.text}
+                    </button>
+                  ))}
+                  <button
+                    className="file-tab-import"
+                    type="button"
+                    data-testid="forge-import"
+                    onClick={() => void addFile()}
+                    title="Importer un fichier"
+                  >
+                    + Importer
                   </button>
                 </div>
+              </div>
+              {!active ? (
+                <div className="status-strip">
+                  Aucune Source/Golden — importez un CSV sur le Board ou via Ajouter path/fichier
+                </div>
+              ) : (
+                <>
+                  <div className="formula-bar">
+                    <span className="fx">fx</span>
+                    <span className="cell-ref">
+                      {selectedLive ? cellRef(selectedLive.r, selectedLive.c) : '—'}
+                    </span>
+                    {isMultiRange && bounds && (
+                      <span className="range-ref">
+                        {cellRef(bounds.r0, bounds.c0)}:{cellRef(bounds.r1, bounds.c1)}
+                      </span>
+                    )}
+                    <input
+                      value={barText}
+                      onChange={(e) => {
+                        setBarText(e.target.value)
+                        barTextRef.current = e.target.value
+                      }}
+                      onKeyDown={onBarKey}
+                      onBlur={onBarBlur}
+                      aria-label="Formula bar"
+                    />
+                  </div>
+                  {statusMsg && <div className="status-strip">{statusMsg}</div>}
+                  <div
+                    className="grid-wrap"
+                    ref={gridRef}
+                    data-testid="forge-grid"
+                    onScroll={(e) => setScrollTop((e.target as HTMLDivElement).scrollTop)}
+                  >
+                    <div className="forge-rowcount" data-testid="forge-rowcount">
+                      {filteredCount.toLocaleString('fr-FR')} ligne{filteredCount === 1 ? '' : 's'}
+                      {filteredIndices ? ` (filtrées sur ${rows.length.toLocaleString('fr-FR')})` : ''}
+                    </div>
+                    <table
+                      className={`sheet${dragging ? ' is-dragging' : ''}${showFilter ? ' has-filter' : ''}`}
+                      data-testid="forge-sheet"
+                    >
+                      <thead>
+                        <tr>
+                          <th className="corner" />
+                          {headers.map((_, ci) => (
+                            <th
+                              key={`L-${ci}`}
+                              className={`col-letter${bounds && ci >= bounds.c0 && ci <= bounds.c1 ? ' in-sel' : ''}`}
+                              onMouseDown={(e) => onColLetterMouseDown(e, ci)}
+                            >
+                              {colLetter(ci)}
+                            </th>
+                          ))}
+                        </tr>
+                        <tr>
+                          <th className="corner" />
+                          {headers.map((label, ci) => (
+                            <th
+                              key={`H-${ci}`}
+                              className={`col-head${bounds && ci >= bounds.c0 && ci <= bounds.c1 ? ' in-sel' : ''}`}
+                              onMouseDown={(e) => onColLetterMouseDown(e, ci)}
+                              onDoubleClick={(e) => {
+                                e.preventDefault()
+                                doSort(ci, 'asc')
+                              }}
+                            >
+                              {label}
+                            </th>
+                          ))}
+                        </tr>
+                        {showFilter && (
+                          <tr className="filter-row">
+                            <th className="corner" />
+                            {headers.map((_, ci) => (
+                              <th key={`F-${ci}`}>
+                                <input
+                                  className="filter-input"
+                                  placeholder="contains…"
+                                  value={filters[ci] ?? ''}
+                                  onChange={(e) =>
+                                    setFilters((prev) => ({ ...prev, [ci]: e.target.value }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') applyFilters()
+                                  }}
+                                />
+                              </th>
+                            ))}
+                          </tr>
+                        )}
+                      </thead>
+                      <tbody>
+                        {topPad > 0 && (
+                          <tr className="virt-spacer" aria-hidden data-testid="virt-spacer-top">
+                            <td
+                              colSpan={Math.max(1, headers.length + 1)}
+                              style={{ height: topPad, padding: 0, border: 'none' }}
+                            />
+                          </tr>
+                        )}
+                        {visibleRows.map(({ row, dataIndex, id }) => {
+                          const rowInSel = Boolean(bounds && dataIndex >= bounds.r0 && dataIndex <= bounds.r1)
+                          const isProv = highlightRows?.has(dataIndex)
+                          const statusIdx = headers.findIndex((h) => /statut|status/i.test(h))
+                          const statusVal = statusIdx >= 0 ? (row[statusIdx] ?? '') : ''
+                          const ifWarn =
+                            /à vérifier|a verifier|warn|ko/i.test(statusVal) ||
+                            (statusIdx < 0 &&
+                              headers.some(
+                                (h, hi) =>
+                                  /€\/km|eur\/km|cout.*km/i.test(h) &&
+                                  parseFloat((row[hi] ?? '').replace(',', '.')) > 1.3,
+                              ))
+                          return (
+                            <tr
+                              key={id}
+                              data-row-index={dataIndex}
+                              className={
+                                [isProv ? 'provenance-row' : '', ifWarn ? 'if-warn' : '']
+                                  .filter(Boolean)
+                                  .join(' ') || undefined
+                              }
+                              data-provenance={isProv ? '1' : undefined}
+                              data-if-warn={ifWarn ? '1' : undefined}
+                            >
+                              <td
+                                className={`rownum${rowInSel ? ' in-sel' : ''}`}
+                                onMouseDown={(e) => onRowNumMouseDown(e, dataIndex)}
+                              >
+                                {dataIndex + 1}
+                              </td>
+                              {headers.map((label, ci) => {
+                                const isSel = selectedLive?.r === dataIndex && selectedLive?.c === ci
+                                const inRange = Boolean(
+                                  bounds &&
+                                    dataIndex >= bounds.r0 &&
+                                    dataIndex <= bounds.r1 &&
+                                    ci >= bounds.c0 &&
+                                    ci <= bounds.c1 &&
+                                    isMultiRange,
+                                )
+                                const isStatus = /statut|status/i.test(label)
+                                const isComputed = /\/|€\/km|ratio/i.test(label)
+                                const statusClass = isStatus
+                                  ? /ok|valid/i.test(row[ci] ?? '')
+                                    ? 'status-ok'
+                                    : /vérif|warn|ko/i.test(row[ci] ?? '')
+                                      ? 'status-warn'
+                                      : ''
+                                  : ''
+                                return (
+                                  <td
+                                    key={ci}
+                                    className={[
+                                      isSel ? 'selected' : '',
+                                      inRange ? 'in-range' : '',
+                                      isComputed ? 'is-computed' : '',
+                                      statusClass,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' ')}
+                                    onMouseDown={(e) => {
+                                      if (e.button !== 0) return
+                                      e.preventDefault()
+                                      onCellMouseDown(e, dataIndex, ci)
+                                    }}
+                                    onMouseEnter={() => onCellMouseEnter(dataIndex, ci)}
+                                  >
+                                    {fmtCell(row[ci] ?? '')}
+                                  </td>
+                                )
+                              })}
+                            </tr>
+                          )
+                        })}
+                        {bottomPad > 0 && (
+                          <tr className="virt-spacer" aria-hidden data-testid="virt-spacer-bottom">
+                            <td
+                              colSpan={Math.max(1, headers.length + 1)}
+                              style={{ height: bottomPad, padding: 0, border: 'none' }}
+                            />
+                          </tr>
+                        )}
+                        {filteredCount === 0 && (
+                          <tr>
+                            <td className="rownum">—</td>
+                            <td
+                              colSpan={Math.max(1, headers.length)}
+                              style={{ color: 'var(--muted)', padding: 12 }}
+                            >
+                              {headers.length === 0 ? 'Empty table' : 'No rows match filters'}
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="forge-zoom-note">
+                    Toute modification ici met aussitôt à jour les flèches, le KPI et le graphe sur le canevas.
+                  </div>
+                </>
               )}
-            </>
-          )}
+            </div>
+            <aside className="forge-journal-wrap">
+              <WhatIveDone
+                journal
+                scope={scope}
+                day={dayLabel}
+                items={widItems}
+                onUndo={(id) => {
+                  if (undo(id)) setStatusMsg('Annulé')
+                }}
+              />
+              {aiJournal && (
+                <div className="ai-journal-card" data-testid="ai-journal-proposal">
+                  <h4>IA · Proposition : {aiJournal.title}</h4>
+                  <p>{aiJournal.detail}</p>
+                  <div className="ai-journal-actions">
+                    <button
+                      type="button"
+                      className="accept"
+                      data-testid="ai-accept"
+                      onClick={() => {
+                        setShowFilter(true)
+                        setAiJournal(null)
+                        pushLog('IA · Filtrer Km > 100 (accepté)')
+                        setStatusMsg('Proposition acceptée')
+                      }}
+                    >
+                      Accepter
+                    </button>
+                    <button
+                      type="button"
+                      className="refuse"
+                      data-testid="ai-refuse"
+                      onClick={() => {
+                        setAiJournal(null)
+                        pushLog('IA · Proposition refusée')
+                      }}
+                    >
+                      Refuser
+                    </button>
+                  </div>
+                </div>
+              )}
+            </aside>
+          </div>
         </section>
       }
-      wid={<WhatIveDone scope={scope} day={dayLabel} items={widItems} />}
+      wid={<div />}
       footer={
         <Footer
           placeholder="Demande à l'IA une action sur les données…"
           action={
-            <Link className="btn primary" to="/golden">
-              Vers Golden source
+            <Link className="btn primary" to="/board">
+              ← Retour au canevas
             </Link>
           }
         />

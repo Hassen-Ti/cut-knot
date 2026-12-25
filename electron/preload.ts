@@ -7,6 +7,11 @@ type OpenFileOptions = {
   filters?: { name: string; extensions: string[] }[]
 }
 
+type SaveFileOptions = {
+  defaultPath?: string
+  filters?: { name: string; extensions: string[] }[]
+}
+
 type AiHarnessRequest = {
   userMessage: string
   availableColumns: string[]
@@ -17,11 +22,20 @@ type AiHarnessResponse = {
   proposal: unknown
   raw?: unknown
   deterministic: boolean
+  unconfigured?: boolean
 }
 
 const cutknot = {
   openFile: (options?: OpenFileOptions): Promise<string | null> => {
     return ipcRenderer.invoke(IPC.openFile, options) as Promise<string | null>
+  },
+
+  saveFile: (options?: SaveFileOptions): Promise<string | null> => {
+    return ipcRenderer.invoke(IPC.saveFile, options) as Promise<string | null>
+  },
+
+  writeFile: (filePath: string, contents: string): Promise<boolean> => {
+    return ipcRenderer.invoke(IPC.writeFile, filePath, contents) as Promise<boolean>
   },
 
   readFile: (filePath: string): Promise<string> => {
@@ -54,6 +68,15 @@ const cutknot = {
   ai: {
     run: (request: AiHarnessRequest): Promise<AiHarnessResponse> => {
       return ipcRenderer.invoke(IPC.aiRun, request) as Promise<AiHarnessResponse>
+    },
+    hasKey: (): Promise<boolean> => {
+      return ipcRenderer.invoke(IPC.aiHasKey) as Promise<boolean>
+    },
+    setKey: (key: string): Promise<boolean> => {
+      return ipcRenderer.invoke(IPC.aiSetKey, key) as Promise<boolean>
+    },
+    clearKey: (): Promise<boolean> => {
+      return ipcRenderer.invoke(IPC.aiClearKey) as Promise<boolean>
     },
   },
 }

@@ -8,28 +8,35 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { applyCsvToSource, markSourceAndGoldensStale } from '../board/compute.ts'
 import {
   loadedCsvFromFile,
+  openTextFile,
   pickCsvFile,
   readCsvFromPath,
+  saveTextFile,
   type LoadedCsv,
 } from '../board/files.ts'
 import {
+  CHART_H,
+  CHART_W,
   EMPTY_SOURCE_LABEL,
   KPI_H,
   KPI_W,
   MAX_SOURCES,
   ZOOM_STEP,
+  bezierConnectorPath,
   canvasPoint,
   clampZoom,
-  edgePoint,
   goldenChipLabel,
   goldenDims,
+  inboundGolden,
   isEditableType,
   isToggleable,
+  miniPreviewColumns,
   rectsIntersect,
+  rowCountOf,
   snap,
   sourceCount,
   sourceDims,
@@ -38,74 +45,70 @@ import {
   type ItemType,
   type SourceView,
 } from '../board/model.ts'
-import { Footer, Shell3, WhatIveDone, type ToolName } from '../components/Shell'
+import {
+  BOARD_TOOL_SHORTCUTS,
+  BOARD_TOOLS,
+  Footer,
+  Shell3,
+  Tools,
+  WhatIveDone,
+  useHeaderActions,
+  type BoardToolName,
+  type ToolName,
+} from '../components/Shell'
+import { ChartSvg } from '../components/ChartSvg'
 import { KPI_AGG_LABELS, KPI_AGGS, isKpiAgg, numericColumnNames, parseCsv } from '../csv/index.ts'
 import { AiProposal } from '../components/AiProposal'
 import type { AiAction } from '../ai/actions'
-import { engineDispatch } from '../engine/index.ts'
+import {
+  CHART_KIND_LABELS,
+  CHART_KINDS,
+  chartKindIndex,
+  engineDispatch,
+  exportGoldenCsv,
+  exportKpiSummaryCsv,
+  isChartKind,
+  kpiContributingRows,
+  type ChartKind,
+} from '../engine/index.ts'
 import {
   allocId,
   applyWorkspaceConnectors,
   applyWorkspaceItems,
   getWorkspace,
+  resetWorkspace,
   setWorkspaceItemsRaw,
 } from '../workspace/store.ts'
 import { useWorkspace } from '../workspace/useWorkspace.ts'
 
-function Sparkline({ values, kind = 'spark' }: { values: number[]; kind?: 'spark' | 'bars' }) {
-  const w = 140
-  const h = 36
-  const pad = 2
-  const max = Math.max(...values, 1)
-  const min = Math.min(...values, 0)
-  const range = max - min || 1
-  const n = values.length
-
-  if (kind === 'bars') {
-    const gap = 2
-    const barW = Math.max(3, (w - pad * 2 - gap * (n - 1)) / n)
-    return (
-      <svg className="board-kpi-chart" viewBox={`0 0 ${w} ${h}`} width="100%" height={h} aria-hidden>
-        {values.map((v, i) => {
-          const bh = ((v - min) / range) * (h - pad * 2)
-          const x = pad + i * (barW + gap)
-          const y = h - pad - bh
-          return (
-            <rect
-              key={i}
-              x={x}
-              y={y}
-              width={barW}
-              height={Math.max(1.5, bh)}
-              rx={1}
-              fill="currentColor"
-              opacity={0.55 + (i / n) * 0.35}
-            />
-          )
-        })}
-      </svg>
-    )
+function kpiFormulaLabel(item: BoardItem): string {
+  if (item.kpiAgg === 'ratio') {
+    const num = item.kpiNumerator ?? '€'
+    const den = item.kpiDenominator ?? 'Km'
+    return `SUM(${num}) / SUM(${den})`
   }
+  if (item.kpiAgg === 'sum') return `SUM(${item.kpiColumn ?? '…'})`
+  if (item.kpiAgg === 'mean') return `AVG(${item.kpiColumn ?? '…'})`
+  if (item.kpiAgg === 'count') return 'COUNT(*)'
+  return KPI_AGG_LABELS[item.kpiAgg ?? 'mean'] ?? 'KPI'
+}
 
-  const pts = values.map((v, i) => {
-    const x = pad + (i / Math.max(1, n - 1)) * (w - pad * 2)
-    const y = h - pad - ((v - min) / range) * (h - pad * 2)
-    return `${x},${y}`
-  })
-  const area = `${pad},${h - pad} ${pts.join(' ')} ${w - pad},${h - pad}`
-  return (
-    <svg className="board-kpi-chart" viewBox={`0 0 ${w} ${h}`} width="100%" height={h} aria-hidden>
-      <polygon points={area} fill="currentColor" opacity={0.12} />
-      <polyline
-        points={pts.join(' ')}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.75}
-        strokeLinejoin="round"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
+function isComputedHeader(header: string): boolean {
+  const h = header.toLowerCase()
+  return h.includes('/') || h.includes('€/km') || h.includes('eur/km') || h.includes('ratio')
+}
+
+function cellClass(header: string, value: string): string {
+  const parts: string[] = []
+  if (isComputedHeader(header)) parts.push('is-computed')
+  const trimmed = value.trim()
+  if (
+    trimmed !== '' &&
+    (/^-?\d/.test(trimmed) || /[€$%]/.test(trimmed) || /^\(?-?\d[\d\s\u00a0\u202f]*([.,]\d+)?\)?$/.test(trimmed))
+  ) {
+    parts.push('is-num', 'num')
+  }
+  return parts.join(' ')
 }
 
 function makeSource(x: number, y: number, alt: boolean): BoardItem {
@@ -123,7 +126,7 @@ function makeSource(x: number, y: number, alt: boolean): BoardItem {
 }
 
 function makeGolden(x: number, y: number, alt: boolean): BoardItem {
-  const dims = goldenDims('chip', 'last-mile')
+  const dims = goldenDims('chip', 'Feuille propre (Golden)')
   return {
     id: allocId('g'),
     type: 'golden',
@@ -131,7 +134,7 @@ function makeGolden(x: number, y: number, alt: boolean): BoardItem {
     y: snap(y, alt),
     w: dims.w,
     h: dims.h,
-    text: 'last-mile',
+    text: 'Feuille propre (Golden)',
     view: 'chip',
   }
 }
@@ -151,8 +154,38 @@ function makeKpi(x: number, y: number, alt: boolean): BoardItem {
   }
 }
 
+function makeChart(x: number, y: number, alt: boolean): BoardItem {
+  return {
+    id: allocId('ch'),
+    type: 'chart',
+    x: snap(x, alt),
+    y: snap(y, alt),
+    w: CHART_W,
+    h: CHART_H,
+    text: 'Graphe',
+    chartKind: 'bar_vertical',
+  }
+}
+
 export default function Board() {
-  const { items, connectors, log, pushLog } = useWorkspace()
+  const {
+    items,
+    connectors,
+    log,
+    comments,
+    pushLog,
+    undo,
+    addComment,
+    setKpiProvenance,
+    clearKpiProvenance,
+    provenanceKpiId,
+    provenanceRows,
+    exportJson,
+    importJson,
+    beginUndoable,
+  } = useWorkspace()
+  const navigate = useNavigate()
+  const setHeaderActions = useHeaderActions()
   const [tool, setTool] = useState<ToolName>('Select')
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -161,8 +194,9 @@ export default function Board() {
   const [spaceDown, setSpaceDown] = useState(false)
   const [zoom, setZoom] = useState(1)
   const [dropTargetId, setDropTargetId] = useState<string | 'canvas' | null>(null)
+  const [aiUnconfigured, setAiUnconfigured] = useState(false)
   const [aiProposal, setAiProposal] = useState<{
-    response: { proposal: unknown; deterministic: boolean }
+    response: { proposal: unknown; deterministic: boolean; unconfigured?: boolean }
     availableColumns: string[]
     targetSourceId: string
   } | null>(null)
@@ -279,13 +313,29 @@ export default function Board() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const editing = editingId != null || (e.target as HTMLElement)?.isContentEditable
-      if (e.code === 'Space' && !editing) {
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
+      const typing =
+        editingId != null ||
+        target?.isContentEditable ||
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT'
+      if (e.code === 'Space' && !typing) {
         e.preventDefault()
         setSpaceDown(true)
         return
       }
-      if (editing) return
+      if (typing) return
+      const key = e.key.length === 1 ? e.key.toUpperCase() : e.key
+      const toolHit = (BOARD_TOOLS as readonly string[]).find(
+        (name) => BOARD_TOOL_SHORTCUTS[name as BoardToolName] === key,
+      )
+      if (toolHit && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault()
+        setTool(toolHit as ToolName)
+        return
+      }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault()
         const ids = selectedRef.current
@@ -359,6 +409,7 @@ export default function Board() {
     const api = window.cutknot?.ai
     if (!api) {
       pushLog('AI non disponible (mode web)')
+      setAiUnconfigured(true)
       return
     }
 
@@ -376,12 +427,19 @@ export default function Board() {
     const headers = primary.cells?.[0] ?? []
 
     try {
-      pushLog(`Demande AI: ${query}`)
+      pushLog(`Demande AI: ${query}`, 'current')
       const response = await api.run({
         userMessage: query,
         availableColumns: headers,
         context: `Source: ${primary.text}`,
       })
+      if (response.unconfigured || response.proposal == null) {
+        setAiUnconfigured(true)
+        setAiProposal(null)
+        pushLog('IA non configurée')
+        return
+      }
+      setAiUnconfigured(false)
       setAiProposal({ response, availableColumns: headers, targetSourceId: primary.id })
     } catch (error) {
       pushLog(`Erreur AI: ${String(error)}`)
@@ -414,6 +472,9 @@ export default function Board() {
       return
     }
 
+    beginUndoable(
+      `${result.log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
+    )
     let nextItems = items.map((item) =>
       item.id === target.id ? { ...item, cells: result.cells } : item,
     )
@@ -433,11 +494,8 @@ export default function Board() {
 
     applyItems(nextItems)
     if (result.orphanLog) pushLog(result.orphanLog)
-    pushLog(
-      `${result.log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
-    )
     setAiProposal(null)
-  }, [aiProposal, items, pushLog, applyItems])
+  }, [aiProposal, items, pushLog, applyItems, beginUndoable])
 
   const handleAiRefuse = useCallback(() => {
     pushLog('Proposition AI refusée')
@@ -842,14 +900,21 @@ export default function Board() {
 
     const p = canvasPoint(canvas, e.clientX, e.clientY, zoomRef.current)
 
-    if (tool === 'Source' || tool === 'Golden' || tool === 'KPI') {
-      const type: ItemType = tool === 'Source' ? 'source' : tool === 'Golden' ? 'golden' : 'kpi'
+    if (tool === 'Source' || tool === 'Golden' || tool === 'KPI' || tool === 'Chart') {
+      const type: ItemType =
+        tool === 'Source' ? 'source' : tool === 'Golden' ? 'golden' : tool === 'KPI' ? 'kpi' : 'chart'
       if (type === 'source' && sourceCount(items) >= MAX_SOURCES) {
         pushLog('10 sources max')
         return
       }
       const item =
-        type === 'source' ? makeSource(p.x, p.y, e.altKey) : type === 'golden' ? makeGolden(p.x, p.y, e.altKey) : makeKpi(p.x, p.y, e.altKey)
+        type === 'source'
+          ? makeSource(p.x, p.y, e.altKey)
+          : type === 'golden'
+            ? makeGolden(p.x, p.y, e.altKey)
+            : type === 'kpi'
+              ? makeKpi(p.x, p.y, e.altKey)
+              : makeChart(p.x, p.y, e.altKey)
       applyItems([...items, item])
       setSelectedIds([item.id])
       setTool('Select')
@@ -939,7 +1004,10 @@ export default function Board() {
     if (![...e.dataTransfer.types].includes('Files')) return
     e.preventDefault()
     finishDrop()
-    const file = [...e.dataTransfer.files].find((f) => f.name.toLowerCase().endsWith('.csv'))
+    const file = [...e.dataTransfer.files].find((f) => {
+      const n = f.name.toLowerCase()
+      return n.endsWith('.csv') || n.endsWith('.xlsx')
+    })
     if (!file) return
     const canvas = canvasRef.current
     if (!canvas) return
@@ -953,7 +1021,10 @@ export default function Board() {
     e.preventDefault()
     e.stopPropagation()
     finishDrop()
-    const file = [...e.dataTransfer.files].find((f) => f.name.toLowerCase().endsWith('.csv'))
+    const file = [...e.dataTransfer.files].find((f) => {
+      const n = f.name.toLowerCase()
+      return n.endsWith('.csv') || n.endsWith('.xlsx')
+    })
     if (!file) return
     void dropOnSource(item.id, file)
   }
@@ -964,12 +1035,119 @@ export default function Board() {
     )
   }
 
+  const openZoom = (id: string) => {
+    navigate(`/forge?table=${encodeURIComponent(id)}`)
+  }
+
+  const toggleKpiProvenance = (item: BoardItem) => {
+    if (item.type !== 'kpi') return
+    if (provenanceKpiId === item.id) {
+      clearKpiProvenance()
+      return
+    }
+    const golden = inboundGolden(item.id, itemsRef.current, connectorsRef.current)
+    if (!golden?.cells || !item.kpiAgg) return
+    const prov = kpiContributingRows(golden.cells, {
+      agg: item.kpiAgg,
+      column: item.kpiColumn,
+      numerator: item.kpiNumerator,
+      denominator: item.kpiDenominator,
+    })
+    setKpiProvenance(item.id, prov.rowIndices)
+  }
+
+  const saveProject = async () => {
+    const json = exportJson(zoom)
+    const path = await saveTextFile(json, {
+      defaultPath: 'projet.cutknot',
+      filters: [
+        { name: 'Cut Knot', extensions: ['cutknot'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    })
+    if (path) pushLog(`Enregistré « ${path.split(/[/\\]/).pop()} »`)
+  }
+
+  const openProject = async () => {
+    const opened = await openTextFile([
+      { name: 'Cut Knot', extensions: ['cutknot'] },
+      { name: 'All files', extensions: ['*'] },
+    ])
+    if (!opened) return
+    importJson(opened.text, opened.path)
+    pushLog(`Ouvert « ${opened.path.split(/[/\\]/).pop()} »`)
+  }
+
+  const exportCsv = async () => {
+    const golden = itemsRef.current.find((i) => i.type === 'golden' && i.cells)
+    const kpis = itemsRef.current
+      .filter((i) => i.type === 'kpi')
+      .map((i) => ({
+        title: i.text,
+        measure: i.measure ?? '—',
+        agg: i.kpiAgg,
+        column: i.kpiColumn ?? i.kpiNumerator,
+      }))
+    const body = [
+      golden?.cells ? exportGoldenCsv(golden.cells) : '',
+      '',
+      exportKpiSummaryCsv(kpis),
+    ].join('\n')
+    await saveTextFile(body, {
+      defaultPath: 'golden-export.csv',
+      filters: [{ name: 'CSV', extensions: ['csv'] }],
+    })
+    pushLog('Export CSV Golden + KPI')
+  }
+
+  useEffect(() => {
+    if (!setHeaderActions) return
+    setHeaderActions(
+      <>
+        <button
+          type="button"
+          className="header-ghost-btn"
+          data-testid="header-save"
+          onClick={() => void saveProject()}
+        >
+          Enregistrer
+        </button>
+        <button
+          type="button"
+          className="header-ghost-btn"
+          data-testid="header-open"
+          onClick={() => void openProject()}
+        >
+          Ouvrir
+        </button>
+        <button
+          type="button"
+          className="header-ghost-btn"
+          data-testid="header-export-csv"
+          onClick={() => void exportCsv()}
+        >
+          Export CSV
+        </button>
+      </>,
+    )
+    return () => setHeaderActions(null)
+    // Stable chrome: callbacks close over latest refs via function bodies.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setHeaderActions])
+
   useEffect(() => {
     window.__cutknotBoard = {
       getState: () => {
         const snap = getWorkspace()
-        return { items: snap.items, connectors: snap.connectors }
+        return { items: snap.items, connectors: snap.connectors, comments: snap.comments }
       },
+      getLog: () =>
+        getWorkspace().log.map((e) => ({
+          id: e.id ?? '',
+          t: e.t,
+          a: e.a,
+          state: e.state,
+        })),
       loadFromPath: async (id, filePath) => {
         const loaded = await readCsvFromPath(filePath)
         applyCsv(id, loaded)
@@ -983,6 +1161,9 @@ export default function Board() {
             error: error instanceof Error ? error.message : 'Fichier illisible',
           })
         }
+      },
+      loadCells: (id, cells, fileName = 'table.csv') => {
+        applyCsv(id, { name: fileName, cells, filePath: undefined })
       },
       createSource: (x, y) => {
         const item = makeSource(x, y, false)
@@ -999,9 +1180,25 @@ export default function Board() {
         applyItems([...itemsRef.current, item])
         return item.id
       },
+      createChart: (x, y) => {
+        const item = makeChart(x, y, false)
+        applyItems([...itemsRef.current, item])
+        return item.id
+      },
       connect: (fromId, toId) => {
         const id = allocId('c')
-        applyConnectors([...connectorsRef.current, { id, type: 'connector', fromId, toId }])
+        const from = itemsRef.current.find((i) => i.id === fromId)
+        const to = itemsRef.current.find((i) => i.id === toId)
+        let label: string | undefined
+        if (from?.type === 'source' && to?.type === 'golden') label = 'Join · ID'
+        if (from?.type === 'golden' && to?.type === 'kpi') label = 'Ratio'
+        if ((from?.type === 'golden' || from?.type === 'source') && to?.type === 'chart') {
+          label = 'Grouper · Zone'
+        }
+        applyConnectors([
+          ...connectorsRef.current,
+          { id, type: 'connector', fromId, toId, label },
+        ])
         return id
       },
       retarget: (connectorId, fromId, toId) => {
@@ -1029,6 +1226,22 @@ export default function Board() {
           ),
         )
       },
+      setChartKind: (id, kind) => {
+        applyItems(
+          itemsRef.current.map((item) =>
+            item.id === id && item.type === 'chart'
+              ? {
+                  ...item,
+                  chartKind: kind,
+                  text:
+                    kind === 'bar_vertical'
+                      ? 'GRAPHE · COÛT PAR ZONE (€)'
+                      : `GRAPHE · ${CHART_KIND_LABELS[kind]}`,
+                }
+              : item,
+          ),
+        )
+      },
       setView: (id, view) => {
         applyItems(
           itemsRef.current.map((item) => {
@@ -1037,6 +1250,18 @@ export default function Board() {
             return { ...item, view, w: dims.w, h: dims.h }
           }),
         )
+      },
+      addComment: (targetId, author, text) => addComment({ targetId, author, text }),
+      getComments: () => getWorkspace().comments,
+      saveProjectJson: () => exportJson(zoomRef.current),
+      loadProjectJson: (json) => importJson(json),
+      zoomToForge: (id) => openZoom(id),
+      zoomToFit: () => zoomToFit(),
+      reset: () => {
+        resetWorkspace()
+        syncRefsFromStore()
+        setSelectedIds([])
+        setZoom(1)
       },
       acceptSimulatedProposal: (sourceId, action) => acceptSimulatedProposal(sourceId, action),
       refuseSimulatedProposal: () => {
@@ -1047,25 +1272,52 @@ export default function Board() {
     return () => {
       delete window.__cutknotBoard
     }
-  }, [applyCsv, applyItems, applyConnectors, acceptSimulatedProposal, pushLog])
+  }, [
+    applyCsv,
+    applyItems,
+    applyConnectors,
+    acceptSimulatedProposal,
+    pushLog,
+    addComment,
+    exportJson,
+    importJson,
+    navigate,
+  ])
 
   const primaryItem = selectedIds.length === 1 ? items.find((i) => i.id === selectedIds[0]) : undefined
   const primaryConn = selectedIds.length === 1 ? connectors.find((c) => c.id === selectedIds[0]) : undefined
 
   const widItems =
     selectedIds.length > 1
-      ? [{ t: 'now', a: `Selected ${selectedIds.length} items`, state: 'current' as const }, ...log.slice(0, 5)]
+      ? [
+          { t: 'now', a: `Selected ${selectedIds.length} items`, state: 'current' as const },
+          ...log.slice(0, 5).map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state })),
+        ]
       : primaryItem
         ? [
-            { t: 'now', a: `Selected ${primaryItem.type}: “${primaryItem.text}”`, state: 'current' as const },
-            { t: 'pos', a: `at (${Math.round(primaryItem.x)}, ${Math.round(primaryItem.y)})`, state: 'current' as const },
-            ...log.slice(0, 4),
+            {
+              t: 'now',
+              a: `Selected ${primaryItem.type}: “${primaryItem.text}”`,
+              state: 'current' as const,
+            },
+            {
+              t: 'pos',
+              a: `at (${Math.round(primaryItem.x)}, ${Math.round(primaryItem.y)})`,
+              state: 'current' as const,
+            },
+            ...log.slice(0, 4).map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state })),
           ]
         : primaryConn
-          ? [{ t: 'now', a: 'Selected connector', state: 'current' as const }, ...log.slice(0, 5)]
+          ? [
+              { t: 'now', a: 'Selected connector', state: 'current' as const },
+              ...log.slice(0, 5).map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state })),
+            ]
           : connectorDraft
-            ? [{ t: 'now', a: 'Pick connector target…', state: 'current' as const }, ...log.slice(0, 5)]
-            : log
+            ? [
+                { t: 'now', a: 'Pick connector target…', state: 'current' as const },
+                ...log.slice(0, 5).map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state })),
+              ]
+            : log.map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state }))
 
   const scopeLabel =
     selectedIds.length > 1
@@ -1081,181 +1333,205 @@ export default function Board() {
 
   return (
     <Shell3
-      toolProps={{ active: tool, onSelect: (t) => setTool(t as ToolName), variant: 'board' }}
+      hideTools
       center={
-        <section className="panel">
-          <div className="board-titlebar">
-            <div className="panel-title">Board</div>
-            <div className="board-zoom-controls" onPointerDown={(e) => e.stopPropagation()}>
-              <button type="button" className="board-zoom-btn" aria-label="Zoom arrière" onClick={() => zoomBy(-ZOOM_STEP)}>
+        <section className="panel board-vision" data-testid="board-vision">
+          <div className="board-canvas-wrap">
+            <div className="board-floating-tools" data-testid="board-floating-tools" onPointerDown={(e) => e.stopPropagation()}>
+              <Tools active={tool} onSelect={(t) => setTool(t as ToolName)} variant="board" />
+            </div>
+            <div
+              className="board-zoom-pill"
+              data-testid="board-zoom-pill"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <button type="button" aria-label="Zoom arrière" data-testid="zoom-out" onClick={() => zoomBy(-ZOOM_STEP)}>
                 −
               </button>
-              <button type="button" className="board-zoom-pct" title="Double-clic : 100%" onDoubleClick={zoomTo100}>
+              <button
+                type="button"
+                className="zoom-pct"
+                title="Double-clic : 100%"
+                data-testid="zoom-pct"
+                onDoubleClick={zoomTo100}
+                onClick={zoomToFit}
+              >
                 {Math.round(zoom * 100)}%
               </button>
-              <button type="button" className="board-zoom-btn" aria-label="Zoom avant" onClick={() => zoomBy(ZOOM_STEP)}>
+              <button type="button" aria-label="Zoom avant" data-testid="zoom-in" onClick={() => zoomBy(ZOOM_STEP)}>
                 +
               </button>
-              <button type="button" className="board-zoom-btn board-zoom-fit" title="Ajuster" aria-label="Ajuster" onClick={zoomToFit}>
-                ⤢
+              <button
+                type="button"
+                className="zoom-fit"
+                data-testid="zoom-recenter"
+                title="Recentrer"
+                onClick={zoomToFit}
+              >
+                Recentrer
               </button>
             </div>
-          </div>
-          <div
-            className={`board-canvas tool-${tool.toLowerCase()}${spaceDown ? ' panning' : ''}${connectorDraft ? ' connecting' : ''}${dropTargetId === 'canvas' ? ' is-drop-target' : ''}`}
-            ref={canvasRef}
-            onPointerDown={onCanvasPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerUp}
-            onPointerCancel={onPointerUp}
-            onDragOver={onDragOverCanvas}
-            onDragLeave={() => setDropTargetId(null)}
-            onDrop={onDropCanvas}
-          >
-            <div className="board-zoom-space" style={{ width: canvasW * zoom, height: canvasH * zoom }}>
-              <div
-                className="board-world"
-                style={{
-                  width: canvasW,
-                  height: canvasH,
-                  transform: `scale(${zoom})`,
-                  transformOrigin: '0 0',
-                }}
-              >
-                <svg className="board-connectors" width={canvasW} height={canvasH}>
-                  <defs>
-                    <marker
-                      id="tala-arrowhead"
-                      markerWidth="8"
-                      markerHeight="8"
-                      refX="6"
-                      refY="3"
-                      orient="auto"
-                      markerUnits="strokeWidth"
-                    >
-                      <path d="M0,0 L6,3 L0,6 Z" fill="currentColor" />
-                    </marker>
-                  </defs>
-                  {connectors.map((c) => {
-                    const from = items.find((i) => i.id === c.fromId)
-                    const to = items.find((i) => i.id === c.toId)
-                    if (!from || !to) return null
-                    const a = edgePoint(from, to)
-                    const b = edgePoint(to, from)
-                    const selected = selectedIds.includes(c.id)
-                    return (
-                      <g
-                        key={c.id}
-                        className={`board-connector${selected ? ' selected' : ''}`}
-                        data-testid={`connector-${c.id}`}
-                        onPointerDown={(ev) => onPointerDownConnector(ev, c.id)}
+            <div
+              className={`board-canvas tool-${tool.toLowerCase()}${spaceDown ? ' panning' : ''}${connectorDraft ? ' connecting' : ''}${dropTargetId === 'canvas' ? ' is-drop-target' : ''}`}
+              ref={canvasRef}
+              data-testid="board-canvas"
+              onPointerDown={onCanvasPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerUp}
+              onDragOver={onDragOverCanvas}
+              onDragLeave={() => setDropTargetId(null)}
+              onDrop={onDropCanvas}
+            >
+              <div className="board-zoom-space" style={{ width: canvasW * zoom, height: canvasH * zoom }}>
+                <div
+                  className="board-world"
+                  style={{
+                    width: canvasW,
+                    height: canvasH,
+                    transform: `scale(${zoom})`,
+                    transformOrigin: '0 0',
+                  }}
+                >
+                  <svg className="board-connectors" width={canvasW} height={canvasH}>
+                    <defs>
+                      <marker
+                        id="tala-arrowhead"
+                        markerWidth="8"
+                        markerHeight="8"
+                        refX="6"
+                        refY="3"
+                        orient="auto"
+                        markerUnits="strokeWidth"
                       >
-                        <line
-                          x1={a.x}
-                          y1={a.y}
-                          x2={b.x}
-                          y2={b.y}
-                          stroke="transparent"
-                          strokeWidth={14}
-                          style={{ cursor: 'pointer' }}
-                        />
-                        <line
-                          x1={a.x}
-                          y1={a.y}
-                          x2={b.x}
-                          y2={b.y}
-                          stroke="currentColor"
-                          strokeWidth={selected ? 2.5 : 1.75}
-                          markerEnd="url(#tala-arrowhead)"
-                          style={{ pointerEvents: 'none' }}
-                        />
-                        {selected && (
-                          <>
-                            <circle
-                              className="board-connector-handle"
-                              cx={a.x}
-                              cy={a.y}
-                              r={6}
-                              onPointerDown={(ev) => onPointerDownHandle(ev, c.id, 'from')}
-                            />
-                            <circle
-                              className="board-connector-handle"
-                              cx={b.x}
-                              cy={b.y}
-                              r={6}
-                              onPointerDown={(ev) => onPointerDownHandle(ev, c.id, 'to')}
-                            />
-                          </>
-                        )}
-                      </g>
-                    )
-                  })}
-                </svg>
+                        <path d="M0,0 L6,3 L0,6 Z" fill="#2563eb" />
+                      </marker>
+                    </defs>
+                    {connectors.map((c) => {
+                      const from = items.find((i) => i.id === c.fromId)
+                      const to = items.find((i) => i.id === c.toId)
+                      if (!from || !to) return null
+                      const path = bezierConnectorPath(from, to)
+                      const selected = selectedIds.includes(c.id)
+                      const label = c.label ?? ''
+                      const pillW = Math.max(56, label.length * 7 + 20)
+                      const pillH = 22
+                      return (
+                        <g
+                          key={c.id}
+                          className={`board-connector${selected ? ' selected' : ''}`}
+                          data-testid={`connector-${c.id}`}
+                          onPointerDown={(ev) => onPointerDownConnector(ev, c.id)}
+                        >
+                          <path
+                            d={path.d}
+                            fill="none"
+                            stroke="transparent"
+                            strokeWidth={16}
+                            style={{ cursor: 'pointer' }}
+                          />
+                          <path
+                            className="board-connector-path"
+                            d={path.d}
+                            fill="none"
+                            stroke="#2563eb"
+                            strokeWidth={selected ? 2.75 : 2.25}
+                            markerEnd="url(#tala-arrowhead)"
+                            style={{ pointerEvents: 'none' }}
+                          />
+                          {label && (
+                            <g style={{ pointerEvents: 'none' }}>
+                              <rect
+                                className="board-connector-pill"
+                                x={path.mid.x - pillW / 2}
+                                y={path.mid.y - pillH / 2}
+                                width={pillW}
+                                height={pillH}
+                                rx={11}
+                                ry={11}
+                              />
+                              <text
+                                className="board-connector-label"
+                                x={path.mid.x}
+                                y={path.mid.y + 4}
+                                textAnchor="middle"
+                              >
+                                {label}
+                              </text>
+                            </g>
+                          )}
+                          {selected && (
+                            <>
+                              <circle
+                                className="board-connector-handle"
+                                cx={path.start.x}
+                                cy={path.start.y}
+                                r={6}
+                                onPointerDown={(ev) => onPointerDownHandle(ev, c.id, 'from')}
+                              />
+                              <circle
+                                className="board-connector-handle"
+                                cx={path.end.x}
+                                cy={path.end.y}
+                                r={6}
+                                onPointerDown={(ev) => onPointerDownHandle(ev, c.id, 'to')}
+                              />
+                            </>
+                          )}
+                        </g>
+                      )
+                    })}
+                  </svg>
 
-                {items.map((item) => {
-                  const selected = selectedIds.includes(item.id)
-                  const isEditing = editingId === item.id
-                  const grid = item.cells
-                  const isApercu = (item.type === 'source' || item.type === 'golden') && item.view === 'apercu'
-                  const isChip = (item.type === 'source' || item.type === 'golden') && item.view !== 'apercu'
-                  const kpiCols = item.type === 'kpi' ? numericColumnNames(items.find((row) => {
-                    return connectors.some((c) => c.fromId === row.id && c.toId === item.id && row.type === 'golden')
-                  })?.cells) : []
-                  return (
-                    <div
-                      key={item.id}
-                      data-testid={`item-${item.id}`}
-                      data-item-type={item.type}
-                      className={`board-item board-${item.type}${isApercu ? ' is-apercu' : ''}${selected ? ' selected' : ''}${connectorDraft === item.id ? ' connect-source' : ''}${dropTargetId === item.id ? ' is-drop-target' : ''}${item.stale ? ' is-stale' : ''}${item.error ? ' is-error' : ''}`}
-                      style={{
-                        left: item.x,
-                        top: item.y,
-                        width: item.w,
-                        minHeight: item.h,
-                        height: isChip || item.type === 'kpi' ? item.h : undefined,
-                      }}
-                      onPointerDown={(ev) => onPointerDownItem(ev, item)}
-                      onDoubleClick={(ev) => onDoubleClickItem(ev, item)}
-                      onDragOver={(ev) => onDragOverItem(ev, item)}
-                      onDrop={(ev) => onDropItem(ev, item)}
-                    >
-                      {item.type === 'source' && !isApercu && (
-                        <div className="board-source-chip">
-                          <span className="board-source-ico" aria-hidden />
-                          <div
-                            className={`board-source-name${isEditing ? ' editing' : ''}`}
-                            contentEditable={isEditing}
-                            suppressContentEditableWarning
-                            ref={isEditing ? editRef : undefined}
-                            onBlur={isEditing ? commitEdit : undefined}
-                            onKeyDown={isEditing ? onEditKeyDown : undefined}
-                            onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
-                          >
-                            {item.text}
-                          </div>
-                        </div>
-                      )}
-                      {item.type === 'golden' && !isApercu && (
-                        <div className="board-golden-chip">
-                          <span className="board-golden-ico" aria-hidden />
-                          <div
-                            className={`board-golden-name${isEditing ? ' editing' : ''}`}
-                            contentEditable={isEditing}
-                            suppressContentEditableWarning
-                            ref={isEditing ? editRef : undefined}
-                            onBlur={isEditing ? commitEdit : undefined}
-                            onKeyDown={isEditing ? onEditKeyDown : undefined}
-                            onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
-                          >
-                            {goldenChipLabel(item)}
-                          </div>
-                        </div>
-                      )}
-                      {isApercu && (
-                        <div className="board-table-inner">
-                          <div className="board-table-head">
+                  {items.map((item) => {
+                    const selected = selectedIds.includes(item.id)
+                    const isEditing = editingId === item.id
+                    const grid = item.cells
+                    const isApercu = (item.type === 'source' || item.type === 'golden') && item.view === 'apercu'
+                    const isChip = (item.type === 'source' || item.type === 'golden') && item.view !== 'apercu'
+                    const mini =
+                      isApercu && grid
+                        ? miniPreviewColumns(grid)
+                        : { rows: [] as string[][], colIndices: [] as number[], hiddenCols: 0 }
+                    const headers = mini.rows[0] ?? grid?.[0] ?? []
+                    const fullHeaderCount = grid?.[0]?.length ?? 0
+                    const kpiCols =
+                      item.type === 'kpi'
+                        ? numericColumnNames(
+                            items.find((row) =>
+                              connectors.some(
+                                (c) => c.fromId === row.id && c.toId === item.id && row.type === 'golden',
+                              ),
+                            )?.cells,
+                          )
+                        : []
+                    const chartKind: ChartKind =
+                      item.chartKind && isChartKind(String(item.chartKind))
+                        ? (item.chartKind as ChartKind)
+                        : CHART_KINDS[0]
+                    return (
+                      <div
+                        key={item.id}
+                        data-testid={`item-${item.id}`}
+                        data-item-type={item.type}
+                        className={`board-item board-${item.type}${isApercu ? ' is-apercu' : ''}${selected ? ' selected' : ''}${connectorDraft === item.id ? ' connect-source' : ''}${dropTargetId === item.id ? ' is-drop-target' : ''}${item.stale ? ' is-stale' : ''}${item.error ? ' is-error' : ''}`}
+                        style={{
+                          left: item.x,
+                          top: item.y,
+                          width: item.w,
+                          minHeight: item.h,
+                          height: isChip || item.type === 'kpi' || item.type === 'chart' ? item.h : undefined,
+                        }}
+                        onPointerDown={(ev) => onPointerDownItem(ev, item)}
+                        onDoubleClick={(ev) => onDoubleClickItem(ev, item)}
+                        onDragOver={(ev) => onDragOverItem(ev, item)}
+                        onDrop={(ev) => onDropItem(ev, item)}
+                      >
+                        {item.type === 'source' && !isApercu && (
+                          <div className="board-source-chip">
+                            <span className="board-source-ico" aria-hidden />
                             <div
-                              className={`board-table-title${isEditing ? ' editing' : ''}`}
+                              className={`board-source-name${isEditing ? ' editing' : ''}`}
                               contentEditable={isEditing}
                               suppressContentEditableWarning
                               ref={isEditing ? editRef : undefined}
@@ -1263,172 +1539,363 @@ export default function Board() {
                               onKeyDown={isEditing ? onEditKeyDown : undefined}
                               onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
                             >
-                              {item.type === 'golden' ? goldenChipLabel(item) : item.text}
+                              {item.text}
                             </div>
-                            {item.type === 'source' && (
-                              <button
-                                type="button"
-                                className="board-choose"
+                          </div>
+                        )}
+                        {item.type === 'golden' && !isApercu && (
+                          <div className="board-golden-chip">
+                            <span className="board-golden-ico" aria-hidden />
+                            <div
+                              className={`board-golden-name${isEditing ? ' editing' : ''}`}
+                              contentEditable={isEditing}
+                              suppressContentEditableWarning
+                              ref={isEditing ? editRef : undefined}
+                              onBlur={isEditing ? commitEdit : undefined}
+                              onKeyDown={isEditing ? onEditKeyDown : undefined}
+                              onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
+                            >
+                              {goldenChipLabel(item)}
+                            </div>
+                          </div>
+                        )}
+                        {isApercu && (
+                          <div className="board-table-inner">
+                            <div className="board-table-head">
+                              <div
+                                className={`board-table-title${isEditing ? ' editing' : ''}`}
+                                contentEditable={isEditing}
+                                suppressContentEditableWarning
+                                ref={isEditing ? editRef : undefined}
+                                onBlur={isEditing ? commitEdit : undefined}
+                                onKeyDown={isEditing ? onEditKeyDown : undefined}
+                                onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
+                              >
+                                {item.type === 'golden' ? goldenChipLabel(item) : item.text}
+                              </div>
+                              <div className="board-table-actions">
+                                {item.type === 'source' && (
+                                  <button
+                                    type="button"
+                                    className="board-choose"
+                                    onPointerDown={(ev) => ev.stopPropagation()}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation()
+                                      void chooseCsv(item.id)
+                                    }}
+                                  >
+                                    Choisir CSV
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className={`board-zoom-btn${item.type === 'golden' ? ' primary' : ''}`}
+                                  data-testid={item.type === 'golden' ? 'agrandir-editer' : 'plus-zoom'}
+                                  onPointerDown={(ev) => ev.stopPropagation()}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation()
+                                    openZoom(item.id)
+                                  }}
+                                >
+                                  {item.type === 'golden' ? 'Agrandir / Éditer' : '+ Zoom'}
+                                </button>
+                              </div>
+                            </div>
+                            {grid && grid.length > 0 ? (
+                              <>
+                                <div className="board-table-scroll">
+                                  <table
+                                    className="board-mini-table"
+                                    data-testid={item.type === 'golden' ? 'golden-grid' : 'source-grid'}
+                                  >
+                                    <thead>
+                                      <tr>
+                                        {headers.map((cell, ci) => (
+                                          <th key={ci} title={cell}>
+                                            {cell}
+                                          </th>
+                                        ))}
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {mini.rows.slice(1).map((row, ri) => {
+                                        const isProv =
+                                          item.type === 'golden' &&
+                                          provenanceKpiId != null &&
+                                          provenanceRows.includes(ri)
+                                        return (
+                                          <tr
+                                            key={ri}
+                                            data-row={row[0]}
+                                            data-provenance={isProv ? '1' : undefined}
+                                            className={isProv ? 'provenance-row' : undefined}
+                                          >
+                                            {row.map((cell, ci) => (
+                                              <td key={ci} className={cellClass(headers[ci] ?? '', cell)}>
+                                                {cell}
+                                              </td>
+                                            ))}
+                                          </tr>
+                                        )
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                                <div className="board-table-foot">
+                                  <span>
+                                    {rowCountOf(item.cells)} lignes
+                                    {item.type === 'golden'
+                                      ? ` · ${item.lostRows ?? 0} ligne${(item.lostRows ?? 0) === 1 ? '' : 's'} perdue${(item.lostRows ?? 0) === 1 ? '' : 's'}`
+                                      : ' · Source'}
+                                    {mini.hiddenCols > 0
+                                      ? ` · +${mini.hiddenCols} col.`
+                                      : fullHeaderCount > headers.length
+                                        ? ` · +${fullHeaderCount - headers.length} col.`
+                                        : ''}
+                                  </span>
+                                  {item.type === 'golden' && (item.lostRows ?? 0) === 0 && (
+                                    <span className="board-zero-loss" data-testid="zero-loss">
+                                      0 ligne perdue
+                                    </span>
+                                  )}
+                                </div>
+                              </>
+                            ) : (
+                              <div className="board-empty-grid">Choisir CSV</div>
+                            )}
+                          </div>
+                        )}
+                        {item.error && (
+                          <div className="board-source-error" data-testid="source-error">
+                            {item.error}
+                          </div>
+                        )}
+                        {item.stale && (
+                          <button
+                            type="button"
+                            className="board-stale"
+                            data-testid="source-stale"
+                            onPointerDown={(ev) => ev.stopPropagation()}
+                            onClick={(ev) => {
+                              ev.stopPropagation()
+                              if (item.type === 'source') void reloadSource(item.id)
+                            }}
+                          >
+                            {item.type === 'source' ? 'fichier modifié' : 'obsolète'}
+                          </button>
+                        )}
+                        {item.type === 'kpi' && (
+                          <div className="board-kpi-inner">
+                            <div
+                              className={`board-kpi-title${isEditing ? ' editing' : ''}`}
+                              contentEditable={isEditing}
+                              suppressContentEditableWarning
+                              ref={isEditing ? editRef : undefined}
+                              onBlur={isEditing ? commitEdit : undefined}
+                              onKeyDown={isEditing ? onEditKeyDown : undefined}
+                              onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
+                            >
+                              {item.text.startsWith('KPI') ? item.text : `KPI · ${item.text}`}
+                            </div>
+                            <div className="board-kpi-measure-row">
+                              <div
+                                className={`board-kpi-measure${provenanceKpiId === item.id ? ' is-provenance' : ''}`}
+                                data-testid="kpi-measure"
+                                data-provenance={provenanceKpiId === item.id ? '1' : undefined}
+                                title="1 clic — provenance des lignes"
                                 onPointerDown={(ev) => ev.stopPropagation()}
                                 onClick={(ev) => {
                                   ev.stopPropagation()
-                                  void chooseCsv(item.id)
+                                  toggleKpiProvenance(item)
                                 }}
                               >
-                                Choisir CSV
-                              </button>
-                            )}
-                          </div>
-                          {grid && grid.length > 0 ? (
-                            <div className="board-table-scroll">
-                              <table className="board-mini-table" data-testid={item.type === 'golden' ? 'golden-grid' : 'source-grid'}>
-                                <thead>
-                                  <tr>
-                                    {grid[0]?.map((cell, ci) => (
-                                      <th key={ci}>{cell}</th>
-                                    ))}
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {grid.slice(1).map((row, ri) => (
-                                    <tr key={ri} data-row={row[0]}>
-                                      {row.map((cell, ci) => (
-                                        <td key={ci}>{cell}</td>
-                                      ))}
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
+                                {item.measure ?? '—'}
+                              </div>
+                              <span className="board-kpi-formula" data-testid="kpi-formula">
+                                {kpiFormulaLabel(item)}
+                              </span>
                             </div>
-                          ) : (
-                            <div className="board-empty-grid">Choisir CSV</div>
-                          )}
-                        </div>
-                      )}
-                      {item.error && (
-                        <div className="board-source-error" data-testid="source-error">
-                          {item.error}
-                        </div>
-                      )}
-                      {item.stale && (
-                        <button
-                          type="button"
-                          className="board-stale"
-                          data-testid="source-stale"
-                          onPointerDown={(ev) => ev.stopPropagation()}
-                          onClick={(ev) => {
-                            ev.stopPropagation()
-                            if (item.type === 'source') void reloadSource(item.id)
-                          }}
-                        >
-                          {item.type === 'source' ? 'fichier modifié' : 'obsolète'}
-                        </button>
-                      )}
-                      {item.type === 'kpi' && (
-                        <div className="board-kpi-inner">
-                          <div
-                            className={`board-kpi-title${isEditing ? ' editing' : ''}`}
-                            contentEditable={isEditing}
-                            suppressContentEditableWarning
-                            ref={isEditing ? editRef : undefined}
-                            onBlur={isEditing ? commitEdit : undefined}
-                            onKeyDown={isEditing ? onEditKeyDown : undefined}
-                            onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
-                          >
-                            {item.text}
-                          </div>
-                          <div className="board-kpi-measure" data-testid="kpi-measure">
-                            {item.measure ?? '—'}
-                          </div>
-                          <div
-                            className="board-kpi-picker"
-                            data-testid="kpi-picker"
-                            onPointerDown={(ev) => ev.stopPropagation()}
-                          >
-                            <select
-                              aria-label="Agrégat"
-                              value={item.kpiAgg ?? 'mean'}
-                              onChange={(ev) => {
-                                const value = ev.target.value
-                                if (isKpiAgg(value)) setKpiPicker(item.id, { kpiAgg: value })
-                              }}
+                            <div className="board-kpi-caption" data-testid="kpi-provenance">
+                              {provenanceKpiId === item.id
+                                ? `Cliquer sur le chiffre surligne les ${provenanceRows.length} lignes sources · Traçabilité 1 clic · 0 cellule ignorée`
+                                : 'Cliquer sur le chiffre surligne les lignes sources · Traçabilité 1 clic · 0 cellule ignorée'}
+                            </div>
+                            <div
+                              className="board-kpi-picker"
+                              data-testid="kpi-picker"
+                              onPointerDown={(ev) => ev.stopPropagation()}
                             >
-                              {KPI_AGGS.map((agg) => (
-                                <option key={agg} value={agg}>
-                                  {KPI_AGG_LABELS[agg]}
-                                </option>
-                              ))}
-                            </select>
-                            {item.kpiAgg === 'ratio' ? (
-                              <>
-                                <select
-                                  aria-label="Numérateur"
-                                  value={item.kpiNumerator ?? ''}
-                                  onChange={(ev) => setKpiPicker(item.id, { kpiNumerator: ev.target.value })}
-                                >
-                                  <option value="">—</option>
-                                  {kpiCols.map((col) => (
-                                    <option key={`n-${col}`} value={col}>
-                                      {col}
-                                    </option>
-                                  ))}
-                                </select>
-                                <span className="board-kpi-ratio-sep">/</span>
-                                <select
-                                  aria-label="Dénominateur"
-                                  value={item.kpiDenominator ?? ''}
-                                  onChange={(ev) => setKpiPicker(item.id, { kpiDenominator: ev.target.value })}
-                                >
-                                  <option value="">—</option>
-                                  {kpiCols.map((col) => (
-                                    <option key={`d-${col}`} value={col}>
-                                      {col}
-                                    </option>
-                                  ))}
-                                </select>
-                              </>
-                            ) : (
                               <select
-                                aria-label="Colonne"
-                                value={item.kpiColumn ?? ''}
-                                onChange={(ev) => setKpiPicker(item.id, { kpiColumn: ev.target.value })}
+                                aria-label="Agrégat"
+                                value={item.kpiAgg ?? 'mean'}
+                                onChange={(ev) => {
+                                  const value = ev.target.value
+                                  if (isKpiAgg(value)) setKpiPicker(item.id, { kpiAgg: value })
+                                }}
                               >
-                                <option value="">—</option>
-                                {kpiCols.map((col) => (
-                                  <option key={col} value={col}>
-                                    {col}
+                                {KPI_AGGS.map((agg) => (
+                                  <option key={agg} value={agg}>
+                                    {KPI_AGG_LABELS[agg]}
                                   </option>
                                 ))}
                               </select>
-                            )}
+                              {item.kpiAgg === 'ratio' ? (
+                                <>
+                                  <select
+                                    aria-label="Numérateur"
+                                    value={item.kpiNumerator ?? ''}
+                                    onChange={(ev) => setKpiPicker(item.id, { kpiNumerator: ev.target.value })}
+                                  >
+                                    <option value="">—</option>
+                                    {kpiCols.map((col) => (
+                                      <option key={`n-${col}`} value={col}>
+                                        {col}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <span className="board-kpi-ratio-sep">/</span>
+                                  <select
+                                    aria-label="Dénominateur"
+                                    value={item.kpiDenominator ?? ''}
+                                    onChange={(ev) => setKpiPicker(item.id, { kpiDenominator: ev.target.value })}
+                                  >
+                                    <option value="">—</option>
+                                    {kpiCols.map((col) => (
+                                      <option key={`d-${col}`} value={col}>
+                                        {col}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </>
+                              ) : (
+                                <select
+                                  aria-label="Colonne"
+                                  value={item.kpiColumn ?? ''}
+                                  onChange={(ev) => setKpiPicker(item.id, { kpiColumn: ev.target.value })}
+                                >
+                                  <option value="">—</option>
+                                  {kpiCols.map((col) => (
+                                    <option key={col} value={col}>
+                                      {col}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
                           </div>
-                          <Sparkline values={item.spark ?? [20, 28, 24, 35, 30, 42]} kind={item.chartKind ?? 'spark'} />
-                        </div>
-                      )}
-                      {item.type === 'arrow' && <div className="board-arrow-text">{item.text}</div>}
-                    </div>
-                  )
-                })}
+                        )}
+                        {item.type === 'chart' && (
+                          <div className="board-chart-inner" data-testid="board-chart">
+                            <div
+                              className={`board-kpi-title${isEditing ? ' editing' : ''}`}
+                              contentEditable={isEditing}
+                              suppressContentEditableWarning
+                              ref={isEditing ? editRef : undefined}
+                              onBlur={isEditing ? commitEdit : undefined}
+                              onKeyDown={isEditing ? onEditKeyDown : undefined}
+                              onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
+                            >
+                              {item.text.toUpperCase().startsWith('GRAPHE')
+                                ? item.text
+                                : `GRAPHE · ${item.text}`}
+                            </div>
+                            <div
+                              className="board-chart-selector"
+                              onPointerDown={(ev) => ev.stopPropagation()}
+                            >
+                              <select
+                                className="board-chart-select"
+                                data-testid="chart-kind-select"
+                                aria-label="Type de graphe"
+                                value={chartKind}
+                                onChange={(ev) => {
+                                  const v = ev.target.value
+                                  if (isChartKind(v)) {
+                                    applyItems(
+                                      itemsRef.current.map((it) =>
+                                        it.id === item.id
+                                          ? {
+                                              ...it,
+                                              chartKind: v,
+                                              text: `Graphe · ${CHART_KIND_LABELS[v]}`,
+                                            }
+                                          : it,
+                                      ),
+                                    )
+                                  }
+                                }}
+                              >
+                                {CHART_KINDS.map((k, i) => (
+                                  <option key={k} value={k}>
+                                    {CHART_KIND_LABELS[k]} ({i + 1} / 10)
+                                  </option>
+                                ))}
+                              </select>
+                              <span data-testid="chart-kind-index" hidden>
+                                {chartKindIndex(chartKind)} / 10
+                              </span>
+                            </div>
+                            <ChartSvg series={item.chartSeries} />
+                          </div>
+                        )}
+                        {item.type === 'arrow' && <div className="board-arrow-text">{item.text}</div>}
+                      </div>
+                    )
+                  })}
 
-                {marquee && (
-                  <div
-                    className="board-marquee"
-                    style={{
-                      left: marquee.x,
-                      top: marquee.y,
-                      width: marquee.w,
-                      height: marquee.h,
-                    }}
-                  />
-                )}
+                  {comments.map((c) => {
+                    const target = items.find((i) => i.id === c.targetId)
+                    if (!target) return null
+                    // Top-right of the target card, fully above it (0px card overlap).
+                    const left = Math.min(target.x + target.w - 200, canvasW - 220)
+                    const top = Math.max(8, target.y - 58)
+                    return (
+                      <div
+                        key={c.id}
+                        className="board-pinned-comment"
+                        data-testid="pinned-comment"
+                        style={{ left, top }}
+                      >
+                        <span className="author">{c.author}</span>
+                        {c.text}
+                      </div>
+                    )
+                  })}
+
+                  {marquee && (
+                    <div
+                      className="board-marquee"
+                      style={{
+                        left: marquee.x,
+                        top: marquee.y,
+                        width: marquee.w,
+                        height: marquee.h,
+                      }}
+                    />
+                  )}
+                </div>
               </div>
             </div>
           </div>
         </section>
       }
-      wid={<WhatIveDone scope={scopeLabel} day="Lun 13" items={widItems} />}
+      wid={
+        <WhatIveDone
+          scope={scopeLabel}
+          day="Lun 13"
+          items={widItems}
+          onUndo={(id) => {
+            undo(id)
+          }}
+        />
+      }
       footer={
         <>
+          {aiUnconfigured && (
+            <div className="ai-unconfigured" data-testid="ai-unconfigured">
+              IA non configurée — ajoutez une clé Groq dans Réglages.
+            </div>
+          )}
           <Footer
             placeholder="Propose une analyse…"
             onSubmit={handleAiQuery}

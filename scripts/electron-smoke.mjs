@@ -64,6 +64,7 @@ const child = spawn(
       CUT_KNOT_SCREENSHOT_FORGE: forgeShot,
       CUT_KNOT_HARNESS_EXIT: '1',
       CUT_KNOT_NO_SANDBOX: '1',
+      CUT_KNOT_AI_FIXTURE: '1',
       ELECTRON_DISABLE_SECURITY_WARNINGS: '1',
     },
     stdio: 'inherit',

@@ -3,6 +3,35 @@
 export { engineDispatch, encodeCsvBytes } from './dispatch.ts'
 export { executeForge } from './forge.ts'
 export {
+  CHART_KIND_LABELS,
+  CHART_KINDS,
+  chartKindAt,
+  chartKindIndex,
+  computeChartSeries,
+  isChartKind,
+  type ChartAgg,
+  type ChartHeatCell,
+  type ChartKind,
+  type ChartPoint,
+  type ChartSeriesResult,
+  type ChartSpec,
+} from './charts.ts'
+export { executeGroupBy, type GroupByAgg, type GroupByResult, type GroupBySpec } from './groupby.ts'
+export { kpiContributingRows, type KpiProvenance } from './provenance.ts'
+export {
+  CUTKNOT_EXTENSION,
+  CUTKNOT_VERSION,
+  emptyProject,
+  exportGoldenCsv,
+  exportKpiSummaryCsv,
+  parseProject,
+  projectTablesEqual,
+  serializeProject,
+  type CutKnotProject,
+  type PinnedComment,
+} from './project.ts'
+export { isXlsxFileName, parseXlsxBytes } from './xlsx.ts'
+export {
   FORGE_ENGINE_TOOLS,
   decodeEngineRequest,
   decodeEngineResponse,
@@ -10,11 +39,15 @@ export {
   encodeEngineResponse,
   type EngineAiActionRequest,
   type EngineAiActionResponse,
+  type EngineComputeChartRequest,
+  type EngineComputeChartResponse,
   type EngineComputeKpiRequest,
   type EngineComputeKpiResponse,
   type EngineErrorResponse,
   type EngineForgeRequest,
   type EngineForgeResponse,
+  type EngineGroupByRequest,
+  type EngineGroupByResponse,
   type EngineJoinResult,
   type EngineKpiResult,
   type EngineLeftJoinRequest,
@@ -23,12 +56,15 @@ export {
   type EngineLoadCsvBytesResponse,
   type EngineLoadCsvRequest,
   type EngineLoadCsvResponse,
+  type EngineLoadXlsxBytesRequest,
+  type EngineLoadXlsxBytesResponse,
   type EngineMutationMeta,
   type EngineRequest,
   type EngineResponse,
   type EngineTable,
   type ForgeFilterPredicate,
   type ForgeFilterRequest,
+  type ForgeGroupByRequest,
   type ForgeIfRequest,
   type ForgeRequest,
   type ForgeSelectRequest,

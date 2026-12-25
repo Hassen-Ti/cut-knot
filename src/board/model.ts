@@ -1,6 +1,7 @@
+import type { ChartKind, ChartSeriesResult } from '../engine/charts.ts'
 import type { KpiAgg } from '../csv/kpi.ts'
 
-export type ItemType = 'arrow' | 'source' | 'golden' | 'kpi'
+export type ItemType = 'arrow' | 'source' | 'golden' | 'kpi' | 'chart'
 export type SourceView = 'chip' | 'apercu'
 export type JoinStatus = 'no-key'
 
@@ -16,7 +17,7 @@ export type BoardItem = {
   view?: SourceView
   measure?: string
   spark?: number[]
-  chartKind?: 'spark' | 'bars'
+  chartKind?: 'spark' | 'bars' | ChartKind
   filePath?: string
   stale?: boolean
   error?: string
@@ -42,6 +43,20 @@ export type BoardItem = {
    * this Golden. A mismatch means Sources changed and the lock must drop.
    */
   forgeLockKey?: string
+  /** Chart block: category column on the linked sheet. */
+  chartCategoryColumn?: string
+  /** Chart block: value column. */
+  chartValueColumn?: string
+  /** Chart block: series / second axis column (stacked, heatmap). */
+  chartSeriesColumn?: string
+  /** Chart block: scatter X. */
+  chartXColumn?: string
+  /** Chart block: scatter Y. */
+  chartYColumn?: string
+  /** Computed chart series (engine). */
+  chartSeries?: ChartSeriesResult
+  /** Zero-loss badge for mini sheets (orphanRightRows on last join). */
+  lostRows?: number
 }
 
 export type Connector = {
@@ -49,21 +64,27 @@ export type Connector = {
   type: 'connector'
   fromId: string
   toId: string
+  /** Optional arrow label (Join · ID, Ratio, Grouper · Zone). */
+  label?: string
 }
 
 export const GRID = 8
 export const CHIP_H = 36
-export const APERCU_W = 400
-export const APERCU_H = 184
-export const GOLDEN_APERCU_W = 640
-export const GOLDEN_APERCU_H = 204
-export const KPI_W = 200
-export const KPI_H = 168
+export const APERCU_W = 300
+export const APERCU_H = 200
+export const GOLDEN_APERCU_W = 420
+export const GOLDEN_APERCU_H = 230
+export const KPI_W = 280
+export const KPI_H = 200
+export const CHART_W = 320
+export const CHART_H = 240
 export const ZOOM_MIN = 0.25
 export const ZOOM_MAX = 2
 export const ZOOM_STEP = 0.1
 export const MAX_SOURCES = 10
 export const EMPTY_SOURCE_LABEL = 'Choisir CSV'
+export const MINI_PREVIEW_ROWS = 3
+export const MINI_PREVIEW_COLS = 5
 
 export function chipWidth(text: string) {
   return Math.max(112, Math.min(280, 44 + text.length * 7.5))
@@ -82,7 +103,8 @@ export function goldenDims(view: SourceView, text: string) {
 
 export function goldenChipLabel(item: BoardItem) {
   if (item.joinStatus === 'no-key') return 'no join key'
-  return item.text.startsWith('Golden') ? item.text : `Golden · ${item.text}`
+  if (/feuille propre/i.test(item.text) || item.text.startsWith('Golden')) return item.text
+  return `Feuille propre (Golden)`
 }
 
 export function clampZoom(z: number) {
@@ -116,6 +138,30 @@ export function edgePoint(from: BoardItem, to: BoardItem) {
   return dy > 0 ? { x: fc.x, y: from.y + from.h } : { x: fc.x, y: from.y }
 }
 
+/** Smooth cubic bezier path between two board items (wireframe arrows). */
+export function bezierConnectorPath(from: BoardItem, to: BoardItem): {
+  d: string
+  mid: { x: number; y: number }
+  start: { x: number; y: number }
+  end: { x: number; y: number }
+} {
+  const start = edgePoint(from, to)
+  const end = edgePoint(to, from)
+  const dx = end.x - start.x
+  const c1 = { x: start.x + dx * 0.45, y: start.y }
+  const c2 = { x: end.x - dx * 0.45, y: end.y }
+  const mid = {
+    x: 0.125 * start.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * end.x,
+    y: 0.125 * start.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * end.y,
+  }
+  return {
+    d: `M ${start.x} ${start.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${end.x} ${end.y}`,
+    mid,
+    start,
+    end,
+  }
+}
+
 export function canvasPoint(el: HTMLDivElement, clientX: number, clientY: number, zoom: number) {
   const rect = el.getBoundingClientRect()
   return {
@@ -125,7 +171,7 @@ export function canvasPoint(el: HTMLDivElement, clientX: number, clientY: number
 }
 
 export function isEditableType(type: ItemType) {
-  return type === 'source' || type === 'golden' || type === 'kpi'
+  return type === 'source' || type === 'golden' || type === 'kpi' || type === 'chart'
 }
 
 export function isToggleable(type: ItemType) {
@@ -143,6 +189,11 @@ export function fileBaseName(filePath: string) {
 
 export function isCsvFileName(name: string) {
   return name.toLowerCase().endsWith('.csv')
+}
+
+export function isSpreadsheetFileName(name: string) {
+  const lower = name.toLowerCase()
+  return lower.endsWith('.csv') || lower.endsWith('.xlsx')
 }
 
 export function inboundSourceArrows(
@@ -172,4 +223,67 @@ export function inboundGolden(
     if (from?.type === 'golden') return from
   }
   return undefined
+}
+
+/** Sheet (Golden or Source) feeding a chart / KPI. */
+export function inboundSheet(
+  targetId: string,
+  items: BoardItem[],
+  connectors: Connector[],
+): BoardItem | undefined {
+  const byId = new Map(items.map((it) => [it.id, it]))
+  for (const connector of connectors) {
+    if (connector.toId !== targetId) continue
+    const from = byId.get(connector.fromId)
+    if (from?.type === 'golden' || from?.type === 'source') return from
+  }
+  return undefined
+}
+
+export function miniPreview(cells: string[][] | undefined, maxRows = MINI_PREVIEW_ROWS): string[][] {
+  if (!cells || cells.length === 0) return []
+  const header = cells[0] ?? []
+  const body = cells.slice(1, 1 + maxRows)
+  return [header, ...body]
+}
+
+/** Prefer ID + informative columns so Board minis stay readable. */
+export function selectMiniColumnIndices(headers: string[], maxCols = MINI_PREVIEW_COLS): number[] {
+  if (headers.length <= maxCols) return headers.map((_, i) => i)
+  const scored = headers.map((h, i) => {
+    const name = h.toLowerCase()
+    let score = 0
+    if (i === 0) score += 12
+    if (/^id|id[_ ]|tournée|tournee/.test(name)) score += 10
+    if (/montant|€|eur/.test(name)) score += 9
+    if (/^km$|kilom/.test(name)) score += 8
+    if (/zone|région|region/.test(name)) score += 7
+    if (/date/.test(name)) score += 6
+    if (/stop/.test(name)) score += 5
+    if (/véhicule|vehicule|type/.test(name)) score += 4
+    return { i, score }
+  })
+  scored.sort((a, b) => b.score - a.score || a.i - b.i)
+  return scored
+    .slice(0, maxCols)
+    .map((s) => s.i)
+    .sort((a, b) => a - b)
+}
+
+export function miniPreviewColumns(
+  cells: string[][] | undefined,
+  maxRows = MINI_PREVIEW_ROWS,
+  maxCols = MINI_PREVIEW_COLS,
+): { rows: string[][]; colIndices: number[]; hiddenCols: number } {
+  const full = miniPreview(cells, maxRows)
+  if (!full.length) return { rows: [], colIndices: [], hiddenCols: 0 }
+  const headers = full[0] ?? []
+  const colIndices = selectMiniColumnIndices(headers, maxCols)
+  const hiddenCols = Math.max(0, headers.length - colIndices.length)
+  const rows = full.map((row) => colIndices.map((i) => row[i] ?? ''))
+  return { rows, colIndices, hiddenCols }
+}
+
+export function rowCountOf(cells: string[][] | undefined): number {
+  return Math.max(0, (cells?.length ?? 1) - 1)
 }

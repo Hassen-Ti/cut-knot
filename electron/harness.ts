@@ -285,7 +285,7 @@ async function runBoardImport(win: BrowserWindow) {
       const kRatio = items.find((i) => i.id === ${JSON.stringify(ids.kRatio)})
       const cells = g?.cells ?? []
       const row = cells.find((r) => r[0] === 'TRN002')
-      const logs = [...document.querySelectorAll('.wid-list .a')].map((el) => el.textContent ?? '')
+      const logs = (api.getLog ? api.getLog() : []).map((e) => e.a)
       return {
         rowCount: Math.max(0, cells.length - 1),
         trn002Type: row?.[6] ?? '',
@@ -406,7 +406,7 @@ async function runForgeHarness(win: BrowserWindow) {
         tool: 'Filter',
         predicates: [{ column: 'Zone', contains: 'Nord' }],
       })
-      const logs = [...document.querySelectorAll('.wid-list .a')].map((el) => el.textContent ?? '')
+      const logs = (api.getLog ? api.getLog() : []).map((e) => e.a)
       return { ran, logs, tables: forge.listTables() }
     })()
   `)) as {
@@ -431,7 +431,7 @@ async function runForgeHarness(win: BrowserWindow) {
       const s = items.find((i) => i.id === ${JSON.stringify(seeded.s1)})
       const g = items.find((i) => i.id === ${JSON.stringify(seeded.g1)})
       const k = items.find((i) => i.id === ${JSON.stringify(seeded.k1)})
-      const logs = [...document.querySelectorAll('.wid-list .a')].map((el) => el.textContent ?? '')
+      const logs = (api.getLog ? api.getLog() : []).map((e) => e.a)
       return {
         sourceRows: Math.max(0, (s?.cells?.length ?? 1) - 1),
         goldenRows: Math.max(0, (g?.cells?.length ?? 1) - 1),
@@ -518,7 +518,7 @@ async function runAiAcceptHarness(win: BrowserWindow) {
       const after = api.getState()
       const afterKpi = after.items.find((i) => i.id === k1)?.measure ?? ''
       const afterRows = Math.max(0, (after.items.find((i) => i.id === s1)?.cells?.length ?? 1) - 1)
-      const logs = [...document.querySelectorAll('.wid-list .a')].map((el) => el.textContent ?? '')
+      const logs = (api.getLog ? api.getLog() : []).map((e) => e.a)
       return {
         beforeRows,
         afterRows,
@@ -557,9 +557,10 @@ async function runAiAcceptHarness(win: BrowserWindow) {
     await sleep(100)
     logged = Boolean(
       await win.webContents.executeJavaScript(`
-        [...document.querySelectorAll('.wid-list .a')].some((el) =>
-          (el.textContent ?? '').includes('Filtered Km > 100'),
-        )
+        (() => {
+          const api = window.__cutknotBoard
+          return (api?.getLog ? api.getLog() : []).some((e) => e.a.includes('Filtered Km > 100'))
+        })()
       `),
     )
   }
@@ -585,6 +586,85 @@ async function runAiAcceptHarness(win: BrowserWindow) {
   }
 }
 
+async function runLot2VisionShots(win: BrowserWindow) {
+  const tournees = process.env.CUT_KNOT_FIXTURE_TOURNEES
+  const couts = process.env.CUT_KNOT_FIXTURE_COUTS
+  if (!tournees || !couts) {
+    console.error('Lot2 vision shots skipped: missing fixture paths')
+    return
+  }
+
+  try {
+  await win.webContents.executeJavaScript(`window.location.hash = '#/board'`)
+  await waitForSelector(win, '.board-canvas')
+  await waitForBoardApi(win)
+
+  await win.webContents.executeJavaScript(`
+    (async () => {
+      const api = window.__cutknotBoard
+      if (!api) throw new Error('board hook missing')
+      api.reset()
+      // Clear floating tool dock (~84px) + connector whitespace
+      const s1 = api.createSource(168, 64)
+      const s2 = api.createSource(168, 300)
+      const g1 = api.createGolden(580, 160)
+      const k1 = api.createKpi(1100, 88)
+      const ch1 = api.createChart(1100, 400)
+      await api.loadFromPath(s1, ${JSON.stringify(tournees)})
+      await api.loadFromPath(s2, ${JSON.stringify(couts)})
+      api.setView(s1, 'apercu')
+      api.setView(s2, 'apercu')
+      api.setView(g1, 'apercu')
+      api.connect(s1, g1)
+      api.connect(s2, g1)
+      api.connect(g1, k1)
+      api.connect(g1, ch1)
+      api.setKpiPicker(k1, {
+        agg: 'ratio',
+        numerator: 'Montant',
+        denominator: 'Km',
+        title: 'KPI · COÛT MOYEN AU KM',
+      })
+      api.setChartKind(ch1, 'bar_vertical')
+      api.addComment(k1, 'Karim', 'Validé avec la facture mars.')
+      const canvas = document.querySelector('.board-canvas')
+      if (canvas) {
+        canvas.scrollLeft = 0
+        canvas.scrollTop = 0
+      }
+      return { g1 }
+    })()
+  `)
+
+  await sleep(700)
+  await shot(win, 'lot2-board-vision.png')
+  const boardVision = process.env.CUT_KNOT_SCREENSHOT
+  if (boardVision) {
+    const image = await win.webContents.capturePage()
+    await fs.promises.writeFile(boardVision, image.toPNG())
+  }
+
+  await win.webContents.executeJavaScript(`
+    (() => {
+      const api = window.__cutknotBoard
+      const g = api.getState().items.find((i) => i.type === 'golden')
+      if (g) api.zoomToForge(g.id)
+    })()
+  `)
+  await waitForSelector(win, '.sheet')
+  await sleep(500)
+  await shot(win, 'lot2-forge-zoom.png')
+  const forgeVision = process.env.CUT_KNOT_SCREENSHOT_FORGE
+  if (forgeVision) {
+    const image = await win.webContents.capturePage()
+    await fs.promises.writeFile(forgeVision, image.toPNG())
+  }
+  } catch (err) {
+    console.error('Lot2 vision shots failed', err)
+    throw err
+  }
+}
+
 export async function runDesktopHarness(win: BrowserWindow) {
   try {
     await waitForSelector(win, '.header')
@@ -593,8 +673,9 @@ export async function runDesktopHarness(win: BrowserWindow) {
       await runBoardImport(win)
       await runAiAcceptHarness(win)
       await runForgeHarness(win)
-    }
-    if (process.env.CUT_KNOT_SCREENSHOT || process.env.CUT_KNOT_SCREENSHOT_FORGE) {
+      await runLot2VisionShots(win)
+    } else if (process.env.CUT_KNOT_SCREENSHOT || process.env.CUT_KNOT_SCREENSHOT_FORGE) {
+      // Avoid overwriting Lot 2 vision shots captured during smoke.
       await takeScreenshots(win)
     }
   } finally {

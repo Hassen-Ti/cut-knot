@@ -1,4 +1,6 @@
-/** Groq API client for AI harness. Uses fixtures when GROQ_API_KEY is missing. */
+/** Groq API client. Fixture mode only when CUT_KNOT_AI_FIXTURE=1 (tests). */
+
+import { readGroqApiKey } from './secrets.ts'
 
 type GroqMessage = {
   role: 'system' | 'user' | 'assistant'
@@ -52,6 +54,8 @@ export type AiHarnessResponse = {
   proposal: unknown
   raw?: GroqResponse
   deterministic: boolean
+  /** True when no key is configured and fixture mode is off. */
+  unconfigured?: boolean
 }
 
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions'
@@ -66,33 +70,33 @@ Provide a brief reason for each proposal.`
 
 function getDeterministicProposal(userMessage: string, columns: string[]): unknown {
   const lower = userMessage.toLowerCase()
-  
+
   if (lower.includes('filtre') && lower.includes('km') && lower.includes('50')) {
     return {
       type: 'filter',
-      column: columns.find(c => c.toLowerCase().includes('km')) || 'Km',
+      column: columns.find((c) => c.toLowerCase().includes('km')) || 'Km',
       operator: '>',
       value: 50,
     }
   }
-  
+
   if (lower.includes('kpi') && lower.includes('coût') && lower.includes('km')) {
     return {
       type: 'create_kpi',
       title: 'Coût / km',
       agg: 'ratio',
-      numerator: columns.find(c => c.toLowerCase().includes('montant')) || 'Montant',
-      denominator: columns.find(c => c.toLowerCase().includes('km')) || 'Km',
+      numerator: columns.find((c) => c.toLowerCase().includes('montant')) || 'Montant',
+      denominator: columns.find((c) => c.toLowerCase().includes('km')) || 'Km',
     }
   }
-  
+
   if (lower.includes('dédupliqu') || lower.includes('doublon')) {
     return {
       type: 'deduplicate',
       keyColumns: [columns[0] || 'ID'],
     }
   }
-  
+
   return {
     type: 'filter',
     column: columns[0] || 'ID',
@@ -102,13 +106,21 @@ function getDeterministicProposal(userMessage: string, columns: string[]): unkno
 }
 
 export async function requestAiProposal(request: AiHarnessRequest): Promise<AiHarnessResponse> {
-  const apiKey = process.env.GROQ_API_KEY
-  
-  if (!apiKey) {
-    console.warn('[AI Harness] GROQ_API_KEY not set, using deterministic fixture')
+  const fixtureMode = process.env.CUT_KNOT_AI_FIXTURE === '1'
+  const apiKey = readGroqApiKey()
+
+  if (fixtureMode) {
     return {
       proposal: getDeterministicProposal(request.userMessage, request.availableColumns),
       deterministic: true,
+    }
+  }
+
+  if (!apiKey) {
+    return {
+      proposal: null,
+      deterministic: false,
+      unconfigured: true,
     }
   }
 

@@ -2,8 +2,16 @@
 
 import { goldenForgeLockKey, recomputeBoard } from '../board/compute.ts'
 import { inboundSourceArrows, type BoardItem, type Connector } from '../board/model.ts'
+import {
+  emptyProject,
+  parseProject,
+  serializeProject,
+  type CutKnotProject,
+  type PinnedComment,
+} from '../engine/project.ts'
 
 export type TimelineEntry = {
+  id?: string
   t: string
   a: string
   state?: 'current' | 'done' | 'deleted'
@@ -13,20 +21,41 @@ export type WorkspaceState = {
   items: BoardItem[]
   connectors: Connector[]
   log: TimelineEntry[]
+  comments: PinnedComment[]
   nextId: number
+  /** Body-row indices highlighted via KPI provenance (on linked Golden). */
+  provenanceRows: number[]
+  provenanceKpiId: string | null
+  /** Absolute path of the open .cutknot project, when known. */
+  projectPath: string | null
+}
+
+type HistorySnapshot = {
+  items: BoardItem[]
+  connectors: Connector[]
+  comments: PinnedComment[]
+  logId: string
 }
 
 const defaultLog: TimelineEntry[] = [
-  { t: '14:02', a: 'Start draft', state: 'done' },
-  { t: '14:08', a: 'Open Board', state: 'done' },
+  { id: 'boot-1', t: '14:02', a: 'Start draft', state: 'done' },
+  { id: 'boot-2', t: '14:08', a: 'Open Board', state: 'done' },
 ]
 
 let state: WorkspaceState = {
   items: [],
   connectors: [],
   log: [...defaultLog],
+  comments: [],
   nextId: 1,
+  provenanceRows: [],
+  provenanceKpiId: null,
+  projectPath: null,
 }
+
+/** Snapshots taken before mutating actions — keyed for undo from What I've done. */
+const history: HistorySnapshot[] = []
+const MAX_HISTORY = 48
 
 type Listener = () => void
 const listeners = new Set<Listener>()
@@ -57,11 +86,53 @@ function stamp(): string {
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
 }
 
-export function pushWorkspaceLog(action: string, entryState: TimelineEntry['state'] = 'done') {
-  const entry: TimelineEntry = { t: stamp(), a: action, state: entryState }
+function cloneItems(items: BoardItem[]): BoardItem[] {
+  // Avoid structuredClone on 100k+ cell matrices (CPU + peak RAM).
+  return items.map((item) => ({
+    ...item,
+    cells: item.cells?.map((row) => row.slice()),
+    spark: item.spark ? item.spark.slice() : item.spark,
+    chartSeries: item.chartSeries ? structuredClone(item.chartSeries) : item.chartSeries,
+  }))
+}
+
+function pushHistory(logId: string) {
+  history.unshift({
+    items: cloneItems(state.items),
+    connectors: structuredClone(state.connectors),
+    comments: structuredClone(state.comments),
+    logId,
+  })
+  if (history.length > MAX_HISTORY) history.length = MAX_HISTORY
+}
+
+/** Capture current workspace before a reversible mutation. Returns the new log entry id. */
+export function beginUndoable(action: string, entryState: TimelineEntry['state'] = 'done'): string {
+  const id = allocId('log')
+  // allocId mutates nextId — snapshot AFTER allocating so restore keeps ids stable enough
+  pushHistory(id)
+  const entry: TimelineEntry = { id, t: stamp(), a: action, state: entryState }
+  // Mark previous "current" entries as done
+  const prevLog = state.log.map((row) =>
+    row.state === 'current' ? { ...row, state: 'done' as const } : row,
+  )
   state = {
     ...state,
-    log: [entry, ...state.log].slice(0, 24),
+    log: [entry, ...prevLog].slice(0, 24),
+  }
+  emit()
+  return id
+}
+
+export function pushWorkspaceLog(action: string, entryState: TimelineEntry['state'] = 'done') {
+  const id = allocId('log')
+  const entry: TimelineEntry = { id, t: stamp(), a: action, state: entryState }
+  const prevLog = state.log.map((row) =>
+    row.state === 'current' ? { ...row, state: 'done' as const } : row,
+  )
+  state = {
+    ...state,
+    log: [entry, ...prevLog].slice(0, 24),
   }
   emit()
   return entry
@@ -87,7 +158,7 @@ function logNewJoinNotes(prev: BoardItem[], next: BoardItem[]) {
   }
 }
 
-/** Replace items and recompute Golden / KPI from Sources + connectors. */
+/** Replace items and recompute Golden / KPI / charts from Sources + connectors. */
 export function applyWorkspaceItems(next: BoardItem[]) {
   const prev = state.items
   const computed = recomputeBoard(next, state.connectors)
@@ -159,12 +230,107 @@ export function applyEngineCells(id: string, cells: string[][] | undefined) {
   }
 }
 
+/** Undo the mutation associated with a What I've done log entry. */
+export function undoLogEntry(logId: string): boolean {
+  const idx = history.findIndex((h) => h.logId === logId)
+  if (idx < 0) return false
+  const snap = history[idx]!
+  history.splice(idx, 1)
+  const computed = recomputeBoard(cloneItems(snap.items), structuredClone(snap.connectors))
+  state = {
+    ...state,
+    items: computed,
+    connectors: structuredClone(snap.connectors),
+    comments: structuredClone(snap.comments),
+    log: state.log.map((entry) =>
+      entry.id === logId ? { ...entry, state: 'deleted' } : entry,
+    ),
+    provenanceRows: [],
+    provenanceKpiId: null,
+  }
+  emit()
+  return true
+}
+
+export function setComments(comments: PinnedComment[]) {
+  state = { ...state, comments }
+  emit()
+}
+
+export function addPinnedComment(comment: Omit<PinnedComment, 'id' | 'createdAt'> & { id?: string }) {
+  const entry: PinnedComment = {
+    id: comment.id ?? allocId('cmt'),
+    targetId: comment.targetId,
+    author: comment.author,
+    text: comment.text,
+    createdAt: new Date().toISOString(),
+  }
+  state = { ...state, comments: [...state.comments, entry] }
+  emit()
+  return entry
+}
+
+export function setProvenance(kpiId: string | null, rowIndices: number[]) {
+  state = {
+    ...state,
+    provenanceKpiId: kpiId,
+    provenanceRows: rowIndices,
+  }
+  emit()
+}
+
+export function clearProvenance() {
+  setProvenance(null, [])
+}
+
+export function toProject(zoom?: number): CutKnotProject {
+  return {
+    version: 1,
+    kind: 'cutknot',
+    items: cloneItems(state.items),
+    connectors: structuredClone(state.connectors),
+    log: structuredClone(state.log),
+    comments: structuredClone(state.comments),
+    nextId: state.nextId,
+    zoom,
+  }
+}
+
+export function loadProject(project: CutKnotProject, projectPath?: string | null) {
+  history.length = 0
+  const computed = recomputeBoard(project.items, project.connectors)
+  state = {
+    items: computed,
+    connectors: project.connectors,
+    log: project.log.length > 0 ? project.log : [...defaultLog],
+    comments: project.comments ?? [],
+    nextId: project.nextId || 1,
+    provenanceRows: [],
+    provenanceKpiId: null,
+    projectPath: projectPath ?? null,
+  }
+  emit()
+}
+
+export function exportProjectJson(zoom?: number): string {
+  return serializeProject(toProject(zoom))
+}
+
+export function importProjectJson(json: string, projectPath?: string | null) {
+  loadProject(parseProject(json), projectPath)
+}
+
 export function resetWorkspace() {
+  history.length = 0
   state = {
     items: [],
     connectors: [],
     log: [...defaultLog],
+    comments: [],
     nextId: 1,
+    provenanceRows: [],
+    provenanceKpiId: null,
+    projectPath: null,
   }
   emit()
 }
@@ -179,3 +345,5 @@ export function workspaceTables(): BoardItem[] {
       !item.error,
   )
 }
+
+export { emptyProject }

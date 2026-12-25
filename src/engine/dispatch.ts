@@ -5,7 +5,10 @@ import { bytesFromBinaryString, decodeCsvBytes } from '../csv/encoding.ts'
 import { joinAggregateLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
 import { computeKpi, formatMeasure, kpiSkippedWarning } from '../csv/kpi.ts'
 import { parseCsv } from '../csv/parse.ts'
+import { computeChartSeries } from './charts.ts'
 import { executeForge } from './forge.ts'
+import { executeGroupBy } from './groupby.ts'
+import { parseXlsxBytes } from './xlsx.ts'
 import type {
   EngineErrorResponse,
   EngineRequest,
@@ -92,6 +95,61 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Fichier illisible'
         return fail('load_csv_bytes', message)
+      }
+    }
+
+    case 'load_xlsx_bytes': {
+      try {
+        const bytes = base64ToBytes(request.bytesBase64)
+        const cells = parseXlsxBytes(bytes)
+        const after = rowCount(cells)
+        return {
+          op: 'load_xlsx_bytes',
+          ok: true,
+          cells,
+          beforeRows: 0,
+          afterRows: after,
+          affectedRows: after,
+          log: `Loaded XLSX: ${after} lignes`,
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Fichier .xlsx illisible'
+        return fail('load_xlsx_bytes', message)
+      }
+    }
+
+    case 'compute_chart': {
+      const before = rowCount(request.cells)
+      const chart = computeChartSeries(request.cells, request.spec)
+      return {
+        op: 'compute_chart',
+        ok: true,
+        cells: request.cells,
+        chart,
+        beforeRows: before,
+        afterRows: before,
+        affectedRows: chart.labels.length,
+        log: `Chart ${request.spec.kind}: ${chart.labels.length} points, total=${chart.total}`,
+      }
+    }
+
+    case 'group_by': {
+      const result = executeGroupBy(request.cells, {
+        categoryColumn: request.categoryColumn,
+        valueColumn: request.valueColumn,
+        agg: request.agg,
+      })
+      return {
+        op: 'group_by',
+        ok: true,
+        cells: result.cells,
+        beforeRows: result.beforeRows,
+        afterRows: result.afterRows,
+        affectedRows: result.afterRows,
+        skippedCells: result.skippedCells,
+        skippedByColumn: result.skippedByColumn,
+        total: result.total,
+        log: result.log,
       }
     }
 

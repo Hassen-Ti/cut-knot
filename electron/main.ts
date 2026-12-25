@@ -4,6 +4,11 @@ import path from 'node:path'
 import { IPC } from './ipc.ts'
 import { assertAbsolutePath } from './paths.ts'
 import { requestAiProposal, type AiHarnessRequest, type AiHarnessResponse } from './groq-client.ts'
+import {
+  clearGroqApiKey,
+  hasGroqApiKey,
+  writeGroqApiKey,
+} from './secrets.ts'
 
 if (process.env.CUT_KNOT_NO_SANDBOX === '1') {
   app.commandLine.appendSwitch('no-sandbox')
@@ -18,6 +23,11 @@ type OpenFileOptions = {
   filters?: { name: string; extensions: string[] }[]
 }
 
+type SaveFileOptions = {
+  defaultPath?: string
+  filters?: { name: string; extensions: string[] }[]
+}
+
 type WatchEntry = {
   watcher: fs.FSWatcher
   sender: Electron.WebContents
@@ -27,7 +37,10 @@ const watchers = new Map<string, WatchEntry>()
 
 function defaultFilters() {
   return [
+    { name: 'CSV / Excel', extensions: ['csv', 'xlsx'] },
     { name: 'CSV', extensions: ['csv'] },
+    { name: 'Excel', extensions: ['xlsx'] },
+    { name: 'Cut Knot', extensions: ['cutknot'] },
     { name: 'All files', extensions: ['*'] },
   ]
 }
@@ -84,9 +97,38 @@ function registerBridge() {
     return result.filePaths[0] ?? null
   })
 
+  ipcMain.handle(IPC.saveFile, async (event, options?: SaveFileOptions) => {
+    if (process.env.CUT_KNOT_SMOKE === '1' && process.env.CUT_KNOT_SMOKE_SAVE) {
+      return process.env.CUT_KNOT_SMOKE_SAVE
+    }
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const dialogOptions: Electron.SaveDialogOptions = {
+      defaultPath: options?.defaultPath,
+      filters: options?.filters ?? [
+        { name: 'Cut Knot', extensions: ['cutknot'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    }
+    const result = win
+      ? await dialog.showSaveDialog(win, dialogOptions)
+      : await dialog.showSaveDialog(dialogOptions)
+    if (result.canceled) return null
+    return result.filePath ?? null
+  })
+
+  ipcMain.handle(IPC.writeFile, async (_event, filePath: unknown, contents: unknown) => {
+    const absolute = assertAbsolutePath(filePath)
+    if (typeof contents !== 'string') {
+      throw new Error('writeFile contents must be a string')
+    }
+    await fs.promises.mkdir(path.dirname(absolute), { recursive: true })
+    await fs.promises.writeFile(absolute, contents, 'utf8')
+    return true
+  })
+
   ipcMain.handle(IPC.readFile, async (_event, filePath: unknown) => {
     const absolute = assertAbsolutePath(filePath)
-    // latin1 keeps every byte so the renderer can detect UTF-8 vs Windows-1252.
+    // latin1 keeps every byte so the renderer can detect UTF-8 vs Windows-1252 / parse xlsx.
     const buf = await fs.promises.readFile(absolute)
     return buf.toString('latin1')
   })
@@ -141,12 +183,25 @@ function registerBridge() {
     }
     return requestAiProposal(aiRequest)
   })
+
+  ipcMain.handle(IPC.aiHasKey, async () => hasGroqApiKey())
+
+  ipcMain.handle(IPC.aiSetKey, async (_event, key: unknown) => {
+    if (typeof key !== 'string') throw new Error('key must be a string')
+    writeGroqApiKey(key)
+    return hasGroqApiKey()
+  })
+
+  ipcMain.handle(IPC.aiClearKey, async () => {
+    clearGroqApiKey()
+    return true
+  })
 }
 
 async function createWindow() {
   const win = new BrowserWindow({
     title: 'Cut Knot',
-    width: 1400,
+    width: 1440,
     height: 900,
     minWidth: 960,
     minHeight: 640,
