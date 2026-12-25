@@ -3,7 +3,7 @@
 import { joinOrphanLog, leftJoin } from '../csv/join.ts'
 import { computeKpi, formatMeasure, kpiSkippedWarning, type KpiSpec } from '../csv/kpi.ts'
 import { parseNumber } from '../csv/numbers.ts'
-import type { AiAction, CreateKpiAction } from './actions.ts'
+import type { AiAction, CompareOperator, CreateKpiAction } from './actions.ts'
 
 export type EngineContext = {
   /** Targeted left/primary table. */
@@ -22,36 +22,34 @@ export type EngineResult = {
   orphanLog?: string
 }
 
-function compareOp(
-  left: string | number,
-  operator: '>' | '<' | '=' | '!=' | '>=' | '<=',
-  right: string | number,
-): boolean {
+/** Numeric when both sides parse as numbers; blank only equals blank (never 0). */
+function matchesCondition(cell: string, operator: CompareOperator, value: string | number): boolean {
+  const left = parseNumber(cell)
+  const right = typeof value === 'number' ? value : parseNumber(value)
+  const numeric = left !== null && right !== null
+  const equal = () => {
+    if (numeric) return left === right
+    const text = String(value)
+    return cell === text || (cell.trim() === '' && text.trim() === '')
+  }
   switch (operator) {
     case '>':
-      return typeof left === 'number' && typeof right === 'number' && left > right
+      return numeric && left > right
     case '<':
-      return typeof left === 'number' && typeof right === 'number' && left < right
+      return numeric && left < right
     case '>=':
-      return typeof left === 'number' && typeof right === 'number' && left >= right
+      return numeric && left >= right
     case '<=':
-      return typeof left === 'number' && typeof right === 'number' && left <= right
+      return numeric && left <= right
     case '=':
-      return left == right
+      return equal()
     case '!=':
-      return left != right
+      return !equal()
     default: {
       const _exhaustive: never = operator
       return _exhaustive
     }
   }
-}
-
-function cellCompareValue(cellValue: string, actionValue: string | number): string | number {
-  const numValue = parseNumber(cellValue)
-  if (numValue !== null) return numValue
-  if (typeof actionValue === 'number') return NaN
-  return cellValue
 }
 
 export function executeAction(ctx: EngineContext, action: AiAction): EngineResult {
@@ -187,8 +185,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
       const filtered = [headers]
       let removed = 0
       for (const row of cells.slice(1)) {
-        const compareValue = cellCompareValue(row[idx] ?? '', action.value)
-        if (compareOp(compareValue, action.operator, action.value)) {
+        if (matchesCondition(row[idx] ?? '', action.operator, action.value)) {
           filtered.push(row)
         } else {
           removed++
@@ -296,8 +293,11 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
       let changed = 0
       const out: string[][] = [outHeaders]
       for (const row of cells.slice(1)) {
-        const compareValue = cellCompareValue(row[condIdx] ?? '', action.condition.value)
-        const match = compareOp(compareValue, action.condition.operator, action.condition.value)
+        const match = matchesCondition(
+          row[condIdx] ?? '',
+          action.condition.operator,
+          action.condition.value,
+        )
         const value = String(match ? action.thenValue : action.elseValue)
         const next = outHeaders.map((_, i) => {
           if (i === targetIdx) return value

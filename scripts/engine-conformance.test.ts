@@ -19,6 +19,7 @@ import {
   type EngineRequest,
 } from '../src/engine/index.ts'
 import { computeKpi, formatMeasure } from '../src/csv/index.ts'
+import { getWorkspace, importProjectJson, resetWorkspace } from '../src/workspace/store.ts'
 
 const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'engine')
 
@@ -223,6 +224,74 @@ describe('Engine workspace sync (Board / Golden / KPI)', () => {
     const golden = next.find((i) => i.id === 'g1')
     assert.equal(golden?.forgeLocked, undefined)
     assert.deepEqual(golden?.cells?.[1], ['Est', '99'])
+  })
+
+  describe('Forge lock vs any Source edit', () => {
+    const body = [['m'], ['1'], ['2'], ['3'], ['4'], ['5'], ['6']]
+    const block = { x: 0, y: 0, w: 1, h: 1 }
+    const source = (cells: string[][]): BoardItem => ({ ...block, id: 's1', type: 'source', text: 's', cells })
+    const golden: BoardItem = {
+      ...block,
+      id: 'g1',
+      type: 'golden',
+      text: 'g',
+      cells: [['m'], ['42']],
+      forgeLocked: true,
+    }
+    const kpi: BoardItem = {
+      ...block,
+      id: 'k1',
+      type: 'kpi',
+      text: 'k',
+      kpiReady: true,
+      kpiAgg: 'sum',
+      kpiColumn: 'm',
+    }
+    const connectors: Connector[] = [
+      { id: 'c1', type: 'connector', fromId: 's1', toId: 'g1' },
+      { id: 'c2', type: 'connector', fromId: 'g1', toId: 'k1' },
+    ]
+    const locked = { ...golden, forgeLockKey: goldenForgeLockKey('g1', [source(body)], connectors) }
+    const measure = (cells: string[][]) =>
+      recomputeBoard([source(cells), locked, kpi], connectors).find((i) => i.id === 'k1')?.measure
+
+    it('keeps the lock on an equal copy of the Source', () => {
+      assert.equal(measure(body.map((row) => row.slice())), '42')
+    })
+
+    for (let r = 0; r < body.length; r += 1) {
+      it(`drops the lock when only row ${r} changes`, () => {
+        const edited = body.map((row, i) => (i === r ? [r === 0 ? 'n' : '1000'] : row))
+        const next = recomputeBoard([source(edited), locked, kpi], connectors)
+        assert.deepEqual(next.find((i) => i.id === 'g1')?.cells, edited)
+      })
+    }
+
+    it('drops the lock when text only moves across a cell boundary', () => {
+      const key = (cells: string[][]) => goldenForgeLockKey('g1', [source(cells)], connectors)
+      assert.notEqual(key([['ab', 'c']]), key([['a', 'bc']]))
+      assert.notEqual(key([['a'], ['b']]), key([['a', 'b']]))
+    })
+
+    it('opens projects saved with the previous lock format without losing Forge work', () => {
+      const legacy = { ...golden, forgeLockKey: 's1:7¦m¦3¦6::0' }
+      importProjectJson(
+        JSON.stringify({
+          version: 1,
+          kind: 'cutknot',
+          items: [source(body), legacy, kpi],
+          connectors,
+          log: [],
+          comments: [],
+          nextId: 9,
+        }),
+      )
+      const items = getWorkspace().items
+      assert.deepEqual(items.find((i) => i.id === 'g1')?.cells, [['m'], ['42']])
+      assert.equal(items.find((i) => i.id === 'g1')?.forgeLockKey, locked.forgeLockKey)
+      assert.equal(items.find((i) => i.id === 'k1')?.measure, '42')
+      resetWorkspace()
+    })
   })
 
   it('keeps an unconnected KPI measure until a Golden is wired', () => {

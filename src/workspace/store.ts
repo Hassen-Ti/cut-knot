@@ -1,6 +1,6 @@
 /** Shared workspace state — Board, Forge, Golden, and KPIs stay in sync. */
 
-import { goldenForgeLockKey, recomputeBoard } from '../board/compute.ts'
+import { goldenForgeLockKey, recomputeBoard, upgradeForgeLockKeys } from '../board/compute.ts'
 import { inboundSourceArrows, type BoardItem, type Connector } from '../board/model.ts'
 import {
   emptyProject,
@@ -298,7 +298,10 @@ export function toProject(zoom?: number): CutKnotProject {
 
 export function loadProject(project: CutKnotProject, projectPath?: string | null) {
   history.length = 0
-  const computed = recomputeBoard(project.items, project.connectors)
+  const computed = recomputeBoard(
+    upgradeForgeLockKeys(project.items, project.connectors),
+    project.connectors,
+  )
   state = {
     items: computed,
     connectors: project.connectors,

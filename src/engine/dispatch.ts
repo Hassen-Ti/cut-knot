@@ -1,5 +1,6 @@
 /** Single Engine entry point — plain JSON request/response for Phase 2 swap. */
 
+import { validateAiAction } from '../ai/actions.ts'
 import { executeAction } from '../ai/engine.ts'
 import { bytesFromBinaryString, decodeCsvBytes } from '../csv/encoding.ts'
 import { joinAggregateLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
@@ -208,6 +209,8 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
     }
 
     case 'ai_action': {
+      const invalid = validateAiAction(request.action, request.cells[0] ?? [])
+      if (invalid) return fail('ai_action', invalid, request.cells)
       const before = rowCount(request.cells)
       const result = executeAction(
         {

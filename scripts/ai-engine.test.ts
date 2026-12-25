@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import { validateAiAction } from '../src/ai/actions.ts'
 import { executeAction, executeOnCells } from '../src/ai/engine.ts'
 import { computeKpi, formatMeasure } from '../src/csv/index.ts'
+import { engineDispatch } from '../src/engine/index.ts'
 
 function snapshot(cells: string[][]) {
   return JSON.stringify(cells)
@@ -273,5 +274,84 @@ describe('AI validation', () => {
 
   it('accepts join without extra columns', () => {
     assert.equal(validateAiAction({ type: 'join' }, ['ID']), null)
+  })
+})
+
+describe('AI engine — filter / if comparisons', () => {
+  const keep = (
+    values: string[],
+    operator: '>' | '<' | '=' | '!=' | '>=' | '<=',
+    value: string | number,
+  ) =>
+    executeOnCells([['V'], ...values.map((v) => [v])], { type: 'filter', column: 'V', operator, value })
+      .cells.slice(1)
+      .map((row) => row[0])
+
+  it('blank is not zero', () => {
+    assert.deepEqual(keep(['0', '5', '', '  '], '!=', ''), ['0', '5'])
+    assert.deepEqual(keep(['0', '5', '', '  '], '=', ''), ['', '  '])
+    assert.deepEqual(keep(['0', '5', ''], '=', 0), ['0'])
+    assert.deepEqual(keep(['0', '5', ''], '<', 3), ['0'])
+  })
+
+  it('numeric strings compare as numbers, French decimals included', () => {
+    assert.deepEqual(keep(['50', '150', 'N/A'], '>', '100'), ['150'])
+    assert.deepEqual(keep(['1,5', '2'], '=', '1,5'), ['1,5'])
+    assert.deepEqual(keep(['1 234,5 €', '2'], '>=', '1234,5'), ['1 234,5 €'])
+  })
+
+  it('text equality is unchanged', () => {
+    assert.deepEqual(keep(['Nord', 'Sud', '5'], '=', 'Nord'), ['Nord'])
+    assert.deepEqual(keep(['Nord', 'Sud', '5'], '!=', 'Nord'), ['Sud', '5'])
+    assert.deepEqual(keep(['N/A', '5'], '!=', 5), ['N/A'])
+  })
+
+  it('IF uses the same comparison', () => {
+    const result = executeOnCells([['V'], ['0'], [''], ['150']], {
+      type: 'if',
+      condition: { column: 'V', operator: '=', value: '' },
+      thenValue: 'vide',
+      elseValue: 'ok',
+      targetColumn: 'F',
+    })
+    assert.deepEqual(result.cells.slice(1).map((row) => row[1]), ['ok', 'vide', 'ok'])
+  })
+})
+
+describe('AI validation — malformed parameters', () => {
+  const condition = { column: 'Km', operator: '>', value: 1 }
+  const ifAction = { type: 'if', condition, thenValue: 'a', elseValue: 'b', targetColumn: 'F' }
+  const invalid: Array<[string, Record<string, unknown>, RegExp]> = [
+    ['unknown filter operator', { type: 'filter', column: 'Km', operator: 'contains', value: 'a' }, /operator/],
+    ['missing filter value', { type: 'filter', column: 'Km', operator: '=' }, /value/],
+    ['ordering against text', { type: 'filter', column: 'Km', operator: '>', value: 'abc' }, /numeric/],
+    ['empty dedupe keys', { type: 'deduplicate', keyColumns: [] }, /keyColumns/],
+    ['unknown clean operation', { type: 'clean_column', column: 'Km', operation: 'upper' }, /operation/],
+    ['unknown sort direction', { type: 'sort', column: 'Km', direction: 'down' }, /direction/],
+    ['unknown if operator', { ...ifAction, condition: { ...condition, operator: '==' } }, /operator/],
+    ['missing thenValue', { ...ifAction, thenValue: undefined }, /thenValue/],
+    ['blank targetColumn', { ...ifAction, targetColumn: ' ' }, /targetColumn/],
+  ]
+  for (const [name, action, message] of invalid) {
+    it(`rejects ${name}, and the engine leaves the table untouched`, () => {
+      assert.match(validateAiAction(action, ['Km']) ?? '', message)
+      const cells = [['Km'], ['1'], ['2'], ['3']]
+      const result = engineDispatch({ op: 'ai_action', cells, action: action as never })
+      assert.equal(result.ok, false)
+      assert.deepEqual(result.cells, cells)
+    })
+  }
+
+  it('still accepts well-formed actions', () => {
+    for (const action of [
+      ifAction,
+      { type: 'filter', column: 'Km', operator: '>', value: '100' },
+      { type: 'filter', column: 'Km', operator: '!=', value: '' },
+      { type: 'deduplicate', keyColumns: ['Km'] },
+      { type: 'clean_column', column: 'Km', operation: 'trim' },
+      { type: 'sort', column: 'Km', direction: 'desc' },
+    ]) {
+      assert.equal(validateAiAction(action, ['Km']), null)
+    }
   })
 })

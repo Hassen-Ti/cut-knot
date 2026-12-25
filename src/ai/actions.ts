@@ -1,5 +1,7 @@
 /** Typed actions proposed by AI, validated and executed by deterministic engine. */
 
+import { parseNumber } from '../csv/numbers.ts'
+
 export const AI_ACTION_TYPES = [
   'clean_column',
   'drop_column',
@@ -14,10 +16,15 @@ export const AI_ACTION_TYPES = [
 
 export type AiActionType = (typeof AI_ACTION_TYPES)[number]
 
+export const COMPARE_OPERATORS = ['>', '<', '=', '!=', '>=', '<='] as const
+export type CompareOperator = (typeof COMPARE_OPERATORS)[number]
+
+export const CLEAN_OPERATIONS = ['trim', 'remove_duplicates', 'remove_blanks'] as const
+
 export type CleanColumnAction = {
   type: 'clean_column'
   column: string
-  operation: 'trim' | 'remove_duplicates' | 'remove_blanks'
+  operation: (typeof CLEAN_OPERATIONS)[number]
 }
 
 export type DropColumnAction = {
@@ -39,7 +46,7 @@ export type JoinAction = {
 export type FilterAction = {
   type: 'filter'
   column: string
-  operator: '>' | '<' | '=' | '!=' | '>=' | '<='
+  operator: CompareOperator
   value: string | number
 }
 
@@ -59,7 +66,7 @@ export type IfAction = {
   type: 'if'
   condition: {
     column: string
-    operator: '>' | '<' | '=' | '!=' | '>=' | '<='
+    operator: CompareOperator
     value: string | number
   }
   thenValue: string | number
@@ -98,6 +105,22 @@ export function isAiActionType(value: unknown): value is AiActionType {
   return typeof value === 'string' && (AI_ACTION_TYPES as readonly string[]).includes(value)
 }
 
+function isScalar(value: unknown): value is string | number {
+  return typeof value === 'string' || typeof value === 'number'
+}
+
+function validateComparison(operator: unknown, value: unknown): string | null {
+  if (!(COMPARE_OPERATORS as readonly unknown[]).includes(operator)) {
+    return `Unknown operator: ${String(operator)}. Available: ${COMPARE_OPERATORS.join(' ')}`
+  }
+  if (!isScalar(value)) return 'value must be a string or a number'
+  // Ordering a column against text matches no row: a filter would empty the table.
+  if (operator !== '=' && operator !== '!=' && parseNumber(String(value)) === null) {
+    return `Operator ${String(operator)} requires a numeric value, got "${value}"`
+  }
+  return null
+}
+
 export function validateAiAction(action: unknown, availableColumns: string[]): string | null {
   if (!action || typeof action !== 'object') {
     return 'Action must be an object'
@@ -118,12 +141,20 @@ export function validateAiAction(action: unknown, availableColumns: string[]): s
       if (!columnSet.has(column)) {
         return `Unknown column: ${column}. Available: ${availableColumns.join(', ')}`
       }
+      if (type === 'clean_column') {
+        const { operation } = action as { operation: unknown }
+        if (!(CLEAN_OPERATIONS as readonly unknown[]).includes(operation)) {
+          return `Unknown operation: ${String(operation)}. Available: ${CLEAN_OPERATIONS.join(', ')}`
+        }
+      }
       return null
     }
 
     case 'deduplicate': {
       const { keyColumns } = action as { keyColumns: unknown }
-      if (!Array.isArray(keyColumns)) return 'keyColumns must be an array'
+      if (!Array.isArray(keyColumns) || keyColumns.length === 0) {
+        return 'keyColumns must be a non-empty array'
+      }
       for (const col of keyColumns) {
         if (typeof col !== 'string') return 'All keyColumns must be strings'
         if (!columnSet.has(col)) {
@@ -143,6 +174,12 @@ export function validateAiAction(action: unknown, availableColumns: string[]): s
       if (!columnSet.has(column)) {
         return `Unknown column: ${column}. Available: ${availableColumns.join(', ')}`
       }
+      if (type === 'filter') {
+        const { operator, value } = action as { operator: unknown; value: unknown }
+        return validateComparison(operator, value)
+      }
+      const { direction } = action as { direction: unknown }
+      if (direction !== 'asc' && direction !== 'desc') return 'direction must be asc or desc'
       return null
     }
 
@@ -160,18 +197,28 @@ export function validateAiAction(action: unknown, availableColumns: string[]): s
     }
 
     case 'if': {
-      const { condition, targetColumn } = action as {
+      const { condition, targetColumn, thenValue, elseValue } = action as {
         condition: unknown
         targetColumn: unknown
+        thenValue: unknown
+        elseValue: unknown
       }
       if (!condition || typeof condition !== 'object') return 'condition must be an object'
-      const { column } = condition as { column: unknown }
+      const { column, operator, value } = condition as {
+        column: unknown
+        operator: unknown
+        value: unknown
+      }
       if (typeof column !== 'string') return 'condition.column must be a string'
       if (!columnSet.has(column)) {
         return `Unknown column: ${column}. Available: ${availableColumns.join(', ')}`
       }
-      if (typeof targetColumn !== 'string') return 'targetColumn must be a string'
-      return null
+      if (typeof targetColumn !== 'string' || targetColumn.trim() === '') {
+        return 'targetColumn must be a non-empty string'
+      }
+      if (!isScalar(thenValue)) return 'thenValue must be a string or a number'
+      if (!isScalar(elseValue)) return 'elseValue must be a string or a number'
+      return validateComparison(operator, value)
     }
 
     case 'create_kpi': {

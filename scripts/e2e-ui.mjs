@@ -418,7 +418,7 @@ try {
       const accepted = api.acceptSimulatedProposal(source.id, {
         type: 'filter',
         column: 'Km',
-        op: '>',
+        operator: '>',
         value: 100,
       })
       api.refuseSimulatedProposal()
@@ -426,6 +426,7 @@ try {
     })
     assert.ok(result.accepted)
     assert.ok(typeof result.accepted.afterRows === 'number' || typeof result.accepted.beforeRows === 'number')
+    assert.ok(result.accepted.afterRows < result.accepted.beforeRows, 'filter Km > 100 removes rows')
   })
 
   await test('undo restores prior KPI measure via What I\'ve done', async () => {
@@ -437,7 +438,7 @@ try {
       api.acceptSimulatedProposal(source.id, {
         type: 'filter',
         column: 'Km',
-        op: '>',
+        operator: '>',
         value: 200,
       })
     })

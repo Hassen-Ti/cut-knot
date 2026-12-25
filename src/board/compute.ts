@@ -24,16 +24,36 @@ function sourceHasData(source: BoardItem): boolean {
   return Boolean(source.cells && source.cells.length > 0 && !source.error)
 }
 
-/** Cheap fingerprint — never JSON.stringify full 100k+ tables. */
+/** Tables are replaced, never mutated in place, so each one is hashed at most once. */
+const fingerprintCache = new WeakMap<string[][], string>()
+
+/** Hash of every cell (two 32-bit lanes) — no JSON.stringify of full 100k+ tables. */
 function cellsFingerprint(cells: string[][] | undefined): string {
   if (!cells) return '∅'
-  const n = cells.length
-  if (n === 0) return '0'
-  const head = cells[0]?.join('\u0001') ?? ''
-  const mid = cells[Math.floor(n / 2)]?.join('\u0001') ?? ''
-  const tail = cells[n - 1]?.join('\u0001') ?? ''
-  return `${n}¦${head}¦${mid}¦${tail}`
+  const cached = fingerprintCache.get(cells)
+  if (cached !== undefined) return cached
+  let h1 = 0xdeadbeef
+  let h2 = 0x41c6ce57
+  const mix = (code: number) => {
+    h1 = Math.imul(h1 ^ code, 2654435761)
+    h2 = Math.imul(h2 ^ code, 1597334677)
+    h1 ^= h1 >>> 15
+    h2 ^= h2 >>> 13
+  }
+  for (const row of cells) {
+    // Lengths first, so text cannot slide across a cell or row boundary unnoticed.
+    mix(row.length)
+    for (const cell of row) {
+      mix(cell.length)
+      for (let i = 0; i < cell.length; i += 1) mix(cell.charCodeAt(i))
+    }
+  }
+  const key = `${cells.length}-${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
+  fingerprintCache.set(cells, key)
+  return key
 }
+
+const LOCK_KEY_PREFIX = 'v2|'
 
 /** Fingerprint of the Sources that feed a Golden — used to drop stale Forge locks. */
 export function goldenForgeLockKey(
@@ -42,12 +62,23 @@ export function goldenForgeLockKey(
   connectors: Connector[],
 ): string {
   const inbound = inboundSourceArrows(goldenId, items, connectors)
-  return inbound
-    .map(
-      (source) =>
-        `${source.id}:${cellsFingerprint(source.cells)}:${source.error ?? ''}:${source.stale ? 1 : 0}`,
-    )
-    .join('|')
+  const parts = inbound.map(
+    (source) =>
+      `${source.id}:${cellsFingerprint(source.cells)}:${source.error ?? ''}:${source.stale ? 1 : 0}`,
+  )
+  return LOCK_KEY_PREFIX + parts.join('|')
+}
+
+/**
+ * Projects saved before the full-content hash carry an older key format. Re-stamp them
+ * on load: a Golden is only ever saved locked if its key matched its Sources.
+ */
+export function upgradeForgeLockKeys(items: BoardItem[], connectors: Connector[]): BoardItem[] {
+  return items.map((item) =>
+    item.forgeLocked && item.forgeLockKey?.startsWith(LOCK_KEY_PREFIX) === false
+      ? { ...item, forgeLockKey: goldenForgeLockKey(item.id, items, connectors) }
+      : item,
+  )
 }
 
 function kpiSpecOf(item: BoardItem, cells: string[][] | undefined): KpiSpec | null {
