@@ -1,11 +1,19 @@
 import { useEffect, useId, useRef, useState, type ReactNode, type SVGProps } from 'react'
-import { Link, NavLink } from 'react-router-dom'
+import { Link, NavLink, useLocation } from 'react-router-dom'
 import { Panel, Group, Separator } from 'react-resizable-panels'
 
 /** Board tools for drag-and-drop data flow canvas. */
 export const BOARD_TOOLS = ['Select', 'Arrow', 'Source', 'Golden', 'KPI', 'Chart'] as const
-/** Data tools for Forge. */
+/** Data tools for Forge — labels match wireframe. */
 export const FORGE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'IF', 'GroupBy'] as const
+export const FORGE_TOOL_LABELS: Record<(typeof FORGE_TOOLS)[number], string> = {
+  Select: 'Select',
+  Filter: 'Filter',
+  Sort: 'Sort',
+  SUM: 'SUM',
+  IF: 'IF',
+  GroupBy: 'Grouper par',
+}
 
 /** @deprecated Prefer BOARD_TOOLS — kept for Board compat. */
 export const TOOLS = BOARD_TOOLS
@@ -24,8 +32,8 @@ function isPaletteTool(name: string): name is PaletteTool {
 function ToolMark({ name }: { name: PaletteTool }) {
   const props: SVGProps<SVGSVGElement> = {
     className: 'tool-mark',
-    width: 20,
-    height: 20,
+    width: 18,
+    height: 18,
     viewBox: '0 0 20 20',
     fill: 'none',
     stroke: 'currentColor',
@@ -75,7 +83,6 @@ function ToolMark({ name }: { name: PaletteTool }) {
         <svg {...props}>
           <path d="M3.5 16.2h13" />
           <path d="M5.5 12.5v3.2M9.5 8.2v7.5M13.5 5.5v10.2" />
-          <path d="M5.5 12.5 9.5 8.2 13.5 5.5" />
         </svg>
       )
     case 'Filter':
@@ -116,18 +123,75 @@ function ToolMark({ name }: { name: PaletteTool }) {
   }
 }
 
-export function AppHeader() {
+function GearIcon() {
   return (
-    <header className="header">
-      <Link to="/source" className="brand">Cut Knot</Link>
-      <nav>
-        <NavLink to="/source">Source</NavLink>
-        <NavLink to="/forge">Forge</NavLink>
-        <NavLink to="/board">Board</NavLink>
-        <NavLink to="/golden">Golden</NavLink>
-        <NavLink to="/kpi">KPI</NavLink>
-        <NavLink to="/settings">Réglages</NavLink>
-      </nav>
+    <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden>
+      <path
+        d="M8.2 2.8h3.6l.4 1.6a5.8 5.8 0 0 1 1.5.9l1.6-.5 1.8 1.8-.5 1.6c.3.5.6 1 .8 1.5l1.6.4v3.6l-1.6.4a5.8 5.8 0 0 1-.8 1.5l.5 1.6-1.8 1.8-1.6-.5a5.8 5.8 0 0 1-1.5.8l-.4 1.6H8.2l-.4-1.6a5.8 5.8 0 0 1-1.5-.8l-1.6.5-1.8-1.8.5-1.6a5.8 5.8 0 0 1-.8-1.5L1.2 11V7.4l1.6-.4c.2-.5.5-1 .8-1.5l-.5-1.6L4.9 2.1l1.6.5c.5-.3 1-.6 1.5-.8l.2-1z"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
+      <circle cx="10" cy="10" r="2.4" stroke="currentColor" strokeWidth="1.2" />
+    </svg>
+  )
+}
+
+export function AppHeader({ flux = 'Coût dernier km · Mars' }: { flux?: string }) {
+  const location = useLocation()
+  const onBoard = location.pathname.includes('board') || location.hash.includes('/board')
+  const onForge = location.pathname.includes('forge') || location.hash.includes('/forge')
+  const canvasMode = onBoard || onForge
+
+  return (
+    <header className={`header${canvasMode ? ' header-canvas' : ''}`} data-testid="app-header">
+      <div className="header-left">
+        <Link to="/board" className="brand">
+          Cut Knot
+        </Link>
+        {canvasMode && (
+          <span className="flux-pill" data-testid="flux-pill">
+            Flux : {flux}
+          </span>
+        )}
+        {!canvasMode && (
+          <nav className="header-nav-legacy" aria-label="Sections">
+            <NavLink to="/source">Source</NavLink>
+            <NavLink to="/forge">Forge</NavLink>
+            <NavLink to="/board">Board</NavLink>
+            <NavLink to="/golden">Golden</NavLink>
+            <NavLink to="/kpi">KPI</NavLink>
+          </nav>
+        )}
+      </div>
+      <div className="header-right">
+        {canvasMode && (
+          <>
+            <div className="avatar-stack" aria-label="Collaborateurs">
+              <span className="avatar" title="Nadia">
+                N
+              </span>
+              <span className="avatar" title="Karim">
+                K
+              </span>
+              <span className="avatar" title="Hassen">
+                H
+              </span>
+            </div>
+            <button type="button" className="btn-share" data-testid="btn-share">
+              Partager
+            </button>
+          </>
+        )}
+        <Link to="/settings" className="btn-settings" title="Réglages" aria-label="Réglages" data-testid="btn-settings">
+          <GearIcon />
+        </Link>
+        {!canvasMode && (
+          <NavLink to="/settings" className="header-settings-link">
+            Réglages
+          </NavLink>
+        )}
+      </div>
     </header>
   )
 }
@@ -138,20 +202,45 @@ export function Tools({
   onTidy,
   tools,
   variant = 'board',
+  pill = false,
 }: {
   active?: string
   onSelect?: (t: string) => void
   onTidy?: () => void
-  /** Custom tool labels; overrides variant defaults. */
   tools?: readonly string[]
   variant?: ToolsVariant
+  /** Horizontal pill toolbar (Forge zoom mode). */
+  pill?: boolean
 }) {
-  const list =
-    tools ??
-    (variant === 'forge' ? FORGE_TOOLS : BOARD_TOOLS)
+  const list = tools ?? (variant === 'forge' ? FORGE_TOOLS : BOARD_TOOLS)
+
+  if (pill) {
+    return (
+      <div className="forge-pills" role="toolbar" aria-label="Outils Forge">
+        {list.map((t) => {
+          const label =
+            variant === 'forge' && (FORGE_TOOLS as readonly string[]).includes(t)
+              ? FORGE_TOOL_LABELS[t as ForgeToolName]
+              : t
+          return (
+            <button
+              key={t}
+              className={`forge-pill${active === t ? ' active' : ''}`}
+              type="button"
+              aria-pressed={active === t}
+              onClick={() => onSelect?.(t)}
+              data-testid={`forge-tool-${t}`}
+            >
+              {label}
+            </button>
+          )
+        })}
+      </div>
+    )
+  }
 
   return (
-    <aside className="panel tools">
+    <aside className={`panel tools${variant === 'board' ? ' tools-board' : ''}`}>
       {list.map((t) => (
         <button
           key={t}
@@ -161,7 +250,11 @@ export function Tools({
           onClick={() => onSelect?.(t)}
         >
           {isPaletteTool(t) ? <ToolMark name={t} /> : <span className="ico" aria-hidden="true" />}
-          <span className="tool-label">{t}</span>
+          <span className="tool-label">
+            {variant === 'forge' && (FORGE_TOOLS as readonly string[]).includes(t)
+              ? FORGE_TOOL_LABELS[t as ForgeToolName]
+              : t}
+          </span>
         </button>
       ))}
       {onTidy && (
@@ -186,33 +279,54 @@ export function WhatIveDone({
   day,
   items,
   onUndo,
+  title = "What I've done",
+  journal = false,
 }: {
   scope: string
   day: string
   items: WidItem[]
-  /** Undo a done entry by log id (from What I've done). */
   onUndo?: (id: string) => void
+  title?: string
+  /** Wireframe Journal style (rounded colored cards). */
+  journal?: boolean
 }) {
   return (
-    <aside className="panel">
-      <div className="panel-title">What I&apos;ve done <span>· {scope}</span></div>
-      <div className="wid-day">{day}</div>
-      <ul className="wid-list">
+    <aside className={`panel${journal ? ' journal-panel' : ''}`}>
+      <div className="panel-title">
+        {journal ? 'Journal (What I\'ve done)' : (
+          <>
+            {title} <span>· {scope}</span>
+          </>
+        )}
+      </div>
+      {!journal && <div className="wid-day">{day}</div>}
+      <ul className={`wid-list${journal ? ' journal-list' : ''}`}>
         {items.map((x, i) => {
           const state = x.state ?? 'done'
           const canUndo = Boolean(onUndo && x.id && state === 'done')
           return (
             <li
               key={x.id ?? `${i}-${x.t}-${x.a}`}
-              className={`wid-${state}${canUndo ? ' wid-undoable' : ''}`}
+              className={`wid-${state}${canUndo ? ' wid-undoable' : ''}${journal ? ' journal-card' : ''}`}
               data-testid={`wid-${state}`}
               title={canUndo ? 'Cliquer pour annuler' : undefined}
               onClick={() => {
                 if (canUndo && x.id) onUndo!(x.id)
               }}
             >
-              <span className="t">{x.t}</span>
-              <span className="a">{x.a}</span>
+              {journal ? (
+                <>
+                  <span className="journal-mark" aria-hidden>
+                    {state === 'done' ? '✓' : state === 'current' ? '●' : '✕'}
+                  </span>
+                  <span className="a">{x.a}</span>
+                </>
+              ) : (
+                <>
+                  <span className="t">{x.t}</span>
+                  <span className="a">{x.a}</span>
+                </>
+              )}
             </li>
           )
         })}
@@ -295,13 +409,23 @@ export function Shell3({
   wid,
   footer,
   toolProps,
+  hideTools = false,
 }: {
   center: ReactNode
   wid: ReactNode
   footer: ReactNode
   toolProps?: ToolProps
+  hideTools?: boolean
 }) {
   const { shellRef, narrow } = useNarrowShell()
+  if (hideTools) {
+    return (
+      <div ref={shellRef} className="shell shell-canvas">
+        <div className="canvas-main">{center}</div>
+        {footer}
+      </div>
+    )
+  }
   return (
     <div ref={shellRef} className={narrow ? 'shell shell-stack' : 'shell'}>
       <Group
@@ -310,9 +434,9 @@ export function Shell3({
         className="main-panels"
       >
         <Panel
-          defaultSize={narrow ? '148px' : '200px'}
-          minSize={narrow ? '120px' : '160px'}
-          maxSize={narrow ? '220px' : '400px'}
+          defaultSize={narrow ? '148px' : '168px'}
+          minSize={narrow ? '120px' : '140px'}
+          maxSize={narrow ? '220px' : '280px'}
           className="tools-panel-wrapper"
         >
           <Tools
@@ -329,9 +453,9 @@ export function Shell3({
         </Panel>
         <Separator className="resize-handle" />
         <Panel
-          defaultSize={narrow ? '160px' : '420px'}
-          minSize={narrow ? '120px' : '280px'}
-          maxSize={narrow ? '240px' : '700px'}
+          defaultSize={narrow ? '160px' : '320px'}
+          minSize={narrow ? '120px' : '260px'}
+          maxSize={narrow ? '240px' : '480px'}
           className="wid-panel-wrapper"
         >
           {wid}

@@ -70,14 +70,14 @@ export type Connector = {
 
 export const GRID = 8
 export const CHIP_H = 36
-export const APERCU_W = 400
-export const APERCU_H = 184
-export const GOLDEN_APERCU_W = 640
-export const GOLDEN_APERCU_H = 204
-export const KPI_W = 200
-export const KPI_H = 168
-export const CHART_W = 260
-export const CHART_H = 200
+export const APERCU_W = 300
+export const APERCU_H = 200
+export const GOLDEN_APERCU_W = 380
+export const GOLDEN_APERCU_H = 230
+export const KPI_W = 280
+export const KPI_H = 200
+export const CHART_W = 320
+export const CHART_H = 240
 export const ZOOM_MIN = 0.25
 export const ZOOM_MAX = 2
 export const ZOOM_STEP = 0.1
@@ -102,7 +102,8 @@ export function goldenDims(view: SourceView, text: string) {
 
 export function goldenChipLabel(item: BoardItem) {
   if (item.joinStatus === 'no-key') return 'no join key'
-  return item.text.startsWith('Golden') ? item.text : `Golden · ${item.text}`
+  if (/feuille propre/i.test(item.text) || item.text.startsWith('Golden')) return item.text
+  return `Feuille propre (Golden)`
 }
 
 export function clampZoom(z: number) {
@@ -134,6 +135,30 @@ export function edgePoint(from: BoardItem, to: BoardItem) {
     return dx > 0 ? { x: from.x + from.w, y: fc.y } : { x: from.x, y: fc.y }
   }
   return dy > 0 ? { x: fc.x, y: from.y + from.h } : { x: fc.x, y: from.y }
+}
+
+/** Smooth cubic bezier path between two board items (wireframe arrows). */
+export function bezierConnectorPath(from: BoardItem, to: BoardItem): {
+  d: string
+  mid: { x: number; y: number }
+  start: { x: number; y: number }
+  end: { x: number; y: number }
+} {
+  const start = edgePoint(from, to)
+  const end = edgePoint(to, from)
+  const dx = end.x - start.x
+  const c1 = { x: start.x + dx * 0.45, y: start.y }
+  const c2 = { x: end.x - dx * 0.45, y: end.y }
+  const mid = {
+    x: 0.125 * start.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * end.x,
+    y: 0.125 * start.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * end.y,
+  }
+  return {
+    d: `M ${start.x} ${start.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${end.x} ${end.y}`,
+    mid,
+    start,
+    end,
+  }
 }
 
 export function canvasPoint(el: HTMLDivElement, clientX: number, clientY: number, zoom: number) {

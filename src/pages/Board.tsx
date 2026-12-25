@@ -26,9 +26,9 @@ import {
   KPI_W,
   MAX_SOURCES,
   ZOOM_STEP,
+  bezierConnectorPath,
   canvasPoint,
   clampZoom,
-  edgePoint,
   goldenChipLabel,
   goldenDims,
   inboundGolden,
@@ -45,7 +45,7 @@ import {
   type ItemType,
   type SourceView,
 } from '../board/model.ts'
-import { Footer, Shell3, WhatIveDone, type ToolName } from '../components/Shell'
+import { Footer, Shell3, Tools, WhatIveDone, type ToolName } from '../components/Shell'
 import { ChartSvg } from '../components/ChartSvg'
 import { KPI_AGG_LABELS, KPI_AGGS, isKpiAgg, numericColumnNames, parseCsv } from '../csv/index.ts'
 import { AiProposal } from '../components/AiProposal'
@@ -53,7 +53,6 @@ import type { AiAction } from '../ai/actions'
 import {
   CHART_KIND_LABELS,
   CHART_KINDS,
-  chartKindAt,
   chartKindIndex,
   engineDispatch,
   exportGoldenCsv,
@@ -72,60 +71,34 @@ import {
 } from '../workspace/store.ts'
 import { useWorkspace } from '../workspace/useWorkspace.ts'
 
-function Sparkline({ values, kind = 'spark' }: { values: number[]; kind?: 'spark' | 'bars' }) {
-  const w = 140
-  const h = 36
-  const pad = 2
-  const max = Math.max(...values, 1)
-  const min = Math.min(...values, 0)
-  const range = max - min || 1
-  const n = values.length
-
-  if (kind === 'bars') {
-    const gap = 2
-    const barW = Math.max(3, (w - pad * 2 - gap * (n - 1)) / n)
-    return (
-      <svg className="board-kpi-chart" viewBox={`0 0 ${w} ${h}`} width="100%" height={h} aria-hidden>
-        {values.map((v, i) => {
-          const bh = ((v - min) / range) * (h - pad * 2)
-          const x = pad + i * (barW + gap)
-          const y = h - pad - bh
-          return (
-            <rect
-              key={i}
-              x={x}
-              y={y}
-              width={barW}
-              height={Math.max(1.5, bh)}
-              rx={1}
-              fill="currentColor"
-              opacity={0.55 + (i / n) * 0.35}
-            />
-          )
-        })}
-      </svg>
-    )
+function kpiFormulaLabel(item: BoardItem): string {
+  if (item.kpiAgg === 'ratio') {
+    const num = item.kpiNumerator ?? '€'
+    const den = item.kpiDenominator ?? 'Km'
+    return `SUM(${num}) / SUM(${den})`
   }
+  if (item.kpiAgg === 'sum') return `SUM(${item.kpiColumn ?? '…'})`
+  if (item.kpiAgg === 'mean') return `AVG(${item.kpiColumn ?? '…'})`
+  if (item.kpiAgg === 'count') return 'COUNT(*)'
+  return KPI_AGG_LABELS[item.kpiAgg ?? 'mean'] ?? 'KPI'
+}
 
-  const pts = values.map((v, i) => {
-    const x = pad + (i / Math.max(1, n - 1)) * (w - pad * 2)
-    const y = h - pad - ((v - min) / range) * (h - pad * 2)
-    return `${x},${y}`
-  })
-  const area = `${pad},${h - pad} ${pts.join(' ')} ${w - pad},${h - pad}`
-  return (
-    <svg className="board-kpi-chart" viewBox={`0 0 ${w} ${h}`} width="100%" height={h} aria-hidden>
-      <polygon points={area} fill="currentColor" opacity={0.12} />
-      <polyline
-        points={pts.join(' ')}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.75}
-        strokeLinejoin="round"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
+function isComputedHeader(header: string): boolean {
+  const h = header.toLowerCase()
+  return h.includes('/') || h.includes('€/km') || h.includes('eur/km') || h.includes('ratio')
+}
+
+function cellClass(header: string, value: string): string {
+  const parts: string[] = []
+  if (isComputedHeader(header)) parts.push('is-computed')
+  const trimmed = value.trim()
+  if (
+    trimmed !== '' &&
+    (/^-?\d/.test(trimmed) || /[€$%]/.test(trimmed) || /^\(?-?\d[\d\s\u00a0\u202f]*([.,]\d+)?\)?$/.test(trimmed))
+  ) {
+    parts.push('is-num', 'num')
+  }
+  return parts.join(' ')
 }
 
 function makeSource(x: number, y: number, alt: boolean): BoardItem {
@@ -143,7 +116,7 @@ function makeSource(x: number, y: number, alt: boolean): BoardItem {
 }
 
 function makeGolden(x: number, y: number, alt: boolean): BoardItem {
-  const dims = goldenDims('chip', 'last-mile')
+  const dims = goldenDims('chip', 'Feuille propre (Golden)')
   return {
     id: allocId('g'),
     type: 'golden',
@@ -151,7 +124,7 @@ function makeGolden(x: number, y: number, alt: boolean): BoardItem {
     y: snap(y, alt),
     w: dims.w,
     h: dims.h,
-    text: 'last-mile',
+    text: 'Feuille propre (Golden)',
     view: 'chip',
   }
 }
@@ -196,6 +169,7 @@ export default function Board() {
     setKpiProvenance,
     clearKpiProvenance,
     provenanceKpiId,
+    provenanceRows,
     exportJson,
     importJson,
     beginUndoable,
@@ -1034,21 +1008,6 @@ export default function Board() {
     )
   }
 
-  const cycleChartKind = (id: string, delta: number) => {
-    applyItems(
-      itemsRef.current.map((item) => {
-        if (item.id !== id || item.type !== 'chart') return item
-        const current =
-          item.chartKind && isChartKind(String(item.chartKind))
-            ? (item.chartKind as ChartKind)
-            : CHART_KINDS[0]
-        const idx = chartKindIndex(current)
-        const next = chartKindAt(idx + delta)
-        return { ...item, chartKind: next, text: `Graphe · ${CHART_KIND_LABELS[next]}` }
-      }),
-    )
-  }
-
   const openZoom = (id: string) => {
     navigate(`/forge?table=${encodeURIComponent(id)}`)
   }
@@ -1068,7 +1027,6 @@ export default function Board() {
       denominator: item.kpiDenominator,
     })
     setKpiProvenance(item.id, prov.rowIndices)
-    openZoom(golden.id)
   }
 
   const saveProject = async () => {
@@ -1121,6 +1079,13 @@ export default function Board() {
         const snap = getWorkspace()
         return { items: snap.items, connectors: snap.connectors, comments: snap.comments }
       },
+      getLog: () =>
+        getWorkspace().log.map((e) => ({
+          id: e.id ?? '',
+          t: e.t,
+          a: e.a,
+          state: e.state,
+        })),
       loadFromPath: async (id, filePath) => {
         const loaded = await readCsvFromPath(filePath)
         applyCsv(id, loaded)
@@ -1200,7 +1165,14 @@ export default function Board() {
         applyItems(
           itemsRef.current.map((item) =>
             item.id === id && item.type === 'chart'
-              ? { ...item, chartKind: kind, text: `Graphe · ${CHART_KIND_LABELS[kind]}` }
+              ? {
+                  ...item,
+                  chartKind: kind,
+                  text:
+                    kind === 'bar_vertical'
+                      ? 'GRAPHE · COÛT PAR ZONE (€)'
+                      : `GRAPHE · ${CHART_KIND_LABELS[kind]}`,
+                }
               : item,
           ),
         )
@@ -1219,6 +1191,7 @@ export default function Board() {
       saveProjectJson: () => exportJson(zoomRef.current),
       loadProjectJson: (json) => importJson(json),
       zoomToForge: (id) => openZoom(id),
+      zoomToFit: () => zoomToFit(),
       reset: () => {
         resetWorkspace()
         syncRefsFromStore()
@@ -1295,25 +1268,20 @@ export default function Board() {
 
   return (
     <Shell3
-      toolProps={{ active: tool, onSelect: (t) => setTool(t as ToolName), variant: 'board' }}
+      hideTools
       center={
-        <section className="panel">
-          <div className="board-titlebar">
-            <div className="panel-title">Board</div>
-            <div className="board-project-bar" onPointerDown={(e) => e.stopPropagation()}>
-              <button type="button" className="board-zoom-btn" onClick={() => void saveProject()}>
-                Enregistrer
-              </button>
-              <button type="button" className="board-zoom-btn" onClick={() => void openProject()}>
-                Ouvrir
-              </button>
-              <button type="button" className="board-zoom-btn" onClick={() => void exportCsv()}>
-                Export CSV
-              </button>
+        <section className="panel board-vision" data-testid="board-vision">
+          <div className="board-canvas-wrap">
+            <div className="board-floating-tools" data-testid="board-floating-tools" onPointerDown={(e) => e.stopPropagation()}>
+              <Tools active={tool} onSelect={(t) => setTool(t as ToolName)} variant="board" />
+            </div>
+            <div className="board-project-dock" onPointerDown={(e) => e.stopPropagation()}>
+              <button type="button" onClick={() => void saveProject()}>Enregistrer</button>
+              <button type="button" onClick={() => void openProject()}>Ouvrir</button>
+              <button type="button" onClick={() => void exportCsv()}>Export CSV</button>
               {selectedIds.length === 1 && (
                 <button
                   type="button"
-                  className="board-zoom-btn"
                   onClick={() => {
                     const id = selectedIds[0]!
                     const text = window.prompt('Commentaire épinglé')
@@ -1326,188 +1294,168 @@ export default function Board() {
                   Commenter
                 </button>
               )}
-            </div>
-            <div className="board-zoom-controls" onPointerDown={(e) => e.stopPropagation()}>
-              <button type="button" className="board-zoom-btn" aria-label="Zoom arrière" onClick={() => zoomBy(-ZOOM_STEP)}>
-                −
-              </button>
-              <button type="button" className="board-zoom-pct" title="Double-clic : 100%" onDoubleClick={zoomTo100}>
+              <button type="button" aria-label="Zoom arrière" onClick={() => zoomBy(-ZOOM_STEP)}>−</button>
+              <button type="button" title="Double-clic : 100%" onDoubleClick={zoomTo100} onClick={zoomToFit}>
                 {Math.round(zoom * 100)}%
               </button>
-              <button type="button" className="board-zoom-btn" aria-label="Zoom avant" onClick={() => zoomBy(ZOOM_STEP)}>
-                +
-              </button>
-              <button type="button" className="board-zoom-btn board-zoom-fit" title="Ajuster" aria-label="Ajuster" onClick={zoomToFit}>
-                ⤢
-              </button>
+              <button type="button" aria-label="Zoom avant" onClick={() => zoomBy(ZOOM_STEP)}>+</button>
             </div>
-          </div>
-          <div
-            className={`board-canvas tool-${tool.toLowerCase()}${spaceDown ? ' panning' : ''}${connectorDraft ? ' connecting' : ''}${dropTargetId === 'canvas' ? ' is-drop-target' : ''}`}
-            ref={canvasRef}
-            onPointerDown={onCanvasPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerUp}
-            onPointerCancel={onPointerUp}
-            onDragOver={onDragOverCanvas}
-            onDragLeave={() => setDropTargetId(null)}
-            onDrop={onDropCanvas}
-          >
-            <div className="board-zoom-space" style={{ width: canvasW * zoom, height: canvasH * zoom }}>
-              <div
-                className="board-world"
-                style={{
-                  width: canvasW,
-                  height: canvasH,
-                  transform: `scale(${zoom})`,
-                  transformOrigin: '0 0',
-                }}
-              >
-                <svg className="board-connectors" width={canvasW} height={canvasH}>
-                  <defs>
-                    <marker
-                      id="tala-arrowhead"
-                      markerWidth="8"
-                      markerHeight="8"
-                      refX="6"
-                      refY="3"
-                      orient="auto"
-                      markerUnits="strokeWidth"
-                    >
-                      <path d="M0,0 L6,3 L0,6 Z" fill="currentColor" />
-                    </marker>
-                  </defs>
-                  {connectors.map((c) => {
-                    const from = items.find((i) => i.id === c.fromId)
-                    const to = items.find((i) => i.id === c.toId)
-                    if (!from || !to) return null
-                    const a = edgePoint(from, to)
-                    const b = edgePoint(to, from)
-                    const selected = selectedIds.includes(c.id)
-                    return (
-                      <g
-                        key={c.id}
-                        className={`board-connector${selected ? ' selected' : ''}`}
-                        data-testid={`connector-${c.id}`}
-                        onPointerDown={(ev) => onPointerDownConnector(ev, c.id)}
+            <div
+              className={`board-canvas tool-${tool.toLowerCase()}${spaceDown ? ' panning' : ''}${connectorDraft ? ' connecting' : ''}${dropTargetId === 'canvas' ? ' is-drop-target' : ''}`}
+              ref={canvasRef}
+              data-testid="board-canvas"
+              onPointerDown={onCanvasPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerUp}
+              onDragOver={onDragOverCanvas}
+              onDragLeave={() => setDropTargetId(null)}
+              onDrop={onDropCanvas}
+            >
+              <div className="board-zoom-space" style={{ width: canvasW * zoom, height: canvasH * zoom }}>
+                <div
+                  className="board-world"
+                  style={{
+                    width: canvasW,
+                    height: canvasH,
+                    transform: `scale(${zoom})`,
+                    transformOrigin: '0 0',
+                  }}
+                >
+                  <svg className="board-connectors" width={canvasW} height={canvasH}>
+                    <defs>
+                      <marker
+                        id="tala-arrowhead"
+                        markerWidth="8"
+                        markerHeight="8"
+                        refX="6"
+                        refY="3"
+                        orient="auto"
+                        markerUnits="strokeWidth"
                       >
-                        <line
-                          x1={a.x}
-                          y1={a.y}
-                          x2={b.x}
-                          y2={b.y}
-                          stroke="transparent"
-                          strokeWidth={14}
-                          style={{ cursor: 'pointer' }}
-                        />
-                        <line
-                          x1={a.x}
-                          y1={a.y}
-                          x2={b.x}
-                          y2={b.y}
-                          stroke="currentColor"
-                          strokeWidth={selected ? 2.5 : 1.75}
-                          markerEnd="url(#tala-arrowhead)"
-                          style={{ pointerEvents: 'none' }}
-                        />
-                        {c.label && (
-                          <text
-                            className="board-connector-label"
-                            x={(a.x + b.x) / 2}
-                            y={(a.y + b.y) / 2 - 6}
-                            textAnchor="middle"
-                            style={{ pointerEvents: 'none', fontSize: 11, fill: '#3b82f6' }}
-                          >
-                            {c.label}
-                          </text>
-                        )}
-                        {selected && (
-                          <>
-                            <circle
-                              className="board-connector-handle"
-                              cx={a.x}
-                              cy={a.y}
-                              r={6}
-                              onPointerDown={(ev) => onPointerDownHandle(ev, c.id, 'from')}
-                            />
-                            <circle
-                              className="board-connector-handle"
-                              cx={b.x}
-                              cy={b.y}
-                              r={6}
-                              onPointerDown={(ev) => onPointerDownHandle(ev, c.id, 'to')}
-                            />
-                          </>
-                        )}
-                      </g>
-                    )
-                  })}
-                </svg>
+                        <path d="M0,0 L6,3 L0,6 Z" fill="#2563eb" />
+                      </marker>
+                    </defs>
+                    {connectors.map((c) => {
+                      const from = items.find((i) => i.id === c.fromId)
+                      const to = items.find((i) => i.id === c.toId)
+                      if (!from || !to) return null
+                      const path = bezierConnectorPath(from, to)
+                      const selected = selectedIds.includes(c.id)
+                      const label = c.label ?? ''
+                      const pillW = Math.max(56, label.length * 7 + 20)
+                      const pillH = 22
+                      return (
+                        <g
+                          key={c.id}
+                          className={`board-connector${selected ? ' selected' : ''}`}
+                          data-testid={`connector-${c.id}`}
+                          onPointerDown={(ev) => onPointerDownConnector(ev, c.id)}
+                        >
+                          <path
+                            d={path.d}
+                            fill="none"
+                            stroke="transparent"
+                            strokeWidth={16}
+                            style={{ cursor: 'pointer' }}
+                          />
+                          <path
+                            className="board-connector-path"
+                            d={path.d}
+                            fill="none"
+                            stroke="#2563eb"
+                            strokeWidth={selected ? 2.75 : 2.25}
+                            markerEnd="url(#tala-arrowhead)"
+                            style={{ pointerEvents: 'none' }}
+                          />
+                          {label && (
+                            <g style={{ pointerEvents: 'none' }}>
+                              <rect
+                                className="board-connector-pill"
+                                x={path.mid.x - pillW / 2}
+                                y={path.mid.y - pillH / 2}
+                                width={pillW}
+                                height={pillH}
+                                rx={11}
+                                ry={11}
+                              />
+                              <text
+                                className="board-connector-label"
+                                x={path.mid.x}
+                                y={path.mid.y + 4}
+                                textAnchor="middle"
+                              >
+                                {label}
+                              </text>
+                            </g>
+                          )}
+                          {selected && (
+                            <>
+                              <circle
+                                className="board-connector-handle"
+                                cx={path.start.x}
+                                cy={path.start.y}
+                                r={6}
+                                onPointerDown={(ev) => onPointerDownHandle(ev, c.id, 'from')}
+                              />
+                              <circle
+                                className="board-connector-handle"
+                                cx={path.end.x}
+                                cy={path.end.y}
+                                r={6}
+                                onPointerDown={(ev) => onPointerDownHandle(ev, c.id, 'to')}
+                              />
+                            </>
+                          )}
+                        </g>
+                      )
+                    })}
+                  </svg>
 
-                {items.map((item) => {
-                  const selected = selectedIds.includes(item.id)
-                  const isEditing = editingId === item.id
-                  const grid = item.cells
-                  const isApercu = (item.type === 'source' || item.type === 'golden') && item.view === 'apercu'
-                  const isChip = (item.type === 'source' || item.type === 'golden') && item.view !== 'apercu'
-                  const kpiCols = item.type === 'kpi' ? numericColumnNames(items.find((row) => {
-                    return connectors.some((c) => c.fromId === row.id && c.toId === item.id && row.type === 'golden')
-                  })?.cells) : []
-                  return (
-                    <div
-                      key={item.id}
-                      data-testid={`item-${item.id}`}
-                      data-item-type={item.type}
-                      className={`board-item board-${item.type}${isApercu ? ' is-apercu' : ''}${selected ? ' selected' : ''}${connectorDraft === item.id ? ' connect-source' : ''}${dropTargetId === item.id ? ' is-drop-target' : ''}${item.stale ? ' is-stale' : ''}${item.error ? ' is-error' : ''}`}
-                      style={{
-                        left: item.x,
-                        top: item.y,
-                        width: item.w,
-                        minHeight: item.h,
-                        height: isChip || item.type === 'kpi' || item.type === 'chart' ? item.h : undefined,
-                      }}
-                      onPointerDown={(ev) => onPointerDownItem(ev, item)}
-                      onDoubleClick={(ev) => onDoubleClickItem(ev, item)}
-                      onDragOver={(ev) => onDragOverItem(ev, item)}
-                      onDrop={(ev) => onDropItem(ev, item)}
-                    >
-                      {item.type === 'source' && !isApercu && (
-                        <div className="board-source-chip">
-                          <span className="board-source-ico" aria-hidden />
-                          <div
-                            className={`board-source-name${isEditing ? ' editing' : ''}`}
-                            contentEditable={isEditing}
-                            suppressContentEditableWarning
-                            ref={isEditing ? editRef : undefined}
-                            onBlur={isEditing ? commitEdit : undefined}
-                            onKeyDown={isEditing ? onEditKeyDown : undefined}
-                            onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
-                          >
-                            {item.text}
-                          </div>
-                        </div>
-                      )}
-                      {item.type === 'golden' && !isApercu && (
-                        <div className="board-golden-chip">
-                          <span className="board-golden-ico" aria-hidden />
-                          <div
-                            className={`board-golden-name${isEditing ? ' editing' : ''}`}
-                            contentEditable={isEditing}
-                            suppressContentEditableWarning
-                            ref={isEditing ? editRef : undefined}
-                            onBlur={isEditing ? commitEdit : undefined}
-                            onKeyDown={isEditing ? onEditKeyDown : undefined}
-                            onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
-                          >
-                            {goldenChipLabel(item)}
-                          </div>
-                        </div>
-                      )}
-                      {isApercu && (
-                        <div className="board-table-inner">
-                          <div className="board-table-head">
+                  {items.map((item) => {
+                    const selected = selectedIds.includes(item.id)
+                    const isEditing = editingId === item.id
+                    const grid = item.cells
+                    const isApercu = (item.type === 'source' || item.type === 'golden') && item.view === 'apercu'
+                    const isChip = (item.type === 'source' || item.type === 'golden') && item.view !== 'apercu'
+                    const headers = grid?.[0] ?? []
+                    const kpiCols =
+                      item.type === 'kpi'
+                        ? numericColumnNames(
+                            items.find((row) =>
+                              connectors.some(
+                                (c) => c.fromId === row.id && c.toId === item.id && row.type === 'golden',
+                              ),
+                            )?.cells,
+                          )
+                        : []
+                    const chartKind: ChartKind =
+                      item.chartKind && isChartKind(String(item.chartKind))
+                        ? (item.chartKind as ChartKind)
+                        : CHART_KINDS[0]
+                    return (
+                      <div
+                        key={item.id}
+                        data-testid={`item-${item.id}`}
+                        data-item-type={item.type}
+                        className={`board-item board-${item.type}${isApercu ? ' is-apercu' : ''}${selected ? ' selected' : ''}${connectorDraft === item.id ? ' connect-source' : ''}${dropTargetId === item.id ? ' is-drop-target' : ''}${item.stale ? ' is-stale' : ''}${item.error ? ' is-error' : ''}`}
+                        style={{
+                          left: item.x,
+                          top: item.y,
+                          width: item.w,
+                          minHeight: item.h,
+                          height: isChip || item.type === 'kpi' || item.type === 'chart' ? item.h : undefined,
+                        }}
+                        onPointerDown={(ev) => onPointerDownItem(ev, item)}
+                        onDoubleClick={(ev) => onDoubleClickItem(ev, item)}
+                        onDragOver={(ev) => onDragOverItem(ev, item)}
+                        onDrop={(ev) => onDropItem(ev, item)}
+                      >
+                        {item.type === 'source' && !isApercu && (
+                          <div className="board-source-chip">
+                            <span className="board-source-ico" aria-hidden />
                             <div
-                              className={`board-table-title${isEditing ? ' editing' : ''}`}
+                              className={`board-source-name${isEditing ? ' editing' : ''}`}
                               contentEditable={isEditing}
                               suppressContentEditableWarning
                               ref={isEditing ? editRef : undefined}
@@ -1515,267 +1463,335 @@ export default function Board() {
                               onKeyDown={isEditing ? onEditKeyDown : undefined}
                               onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
                             >
-                              {item.type === 'golden' ? goldenChipLabel(item) : item.text}
+                              {item.text}
                             </div>
-                            <div className="board-table-actions">
-                              {item.type === 'source' && (
+                          </div>
+                        )}
+                        {item.type === 'golden' && !isApercu && (
+                          <div className="board-golden-chip">
+                            <span className="board-golden-ico" aria-hidden />
+                            <div
+                              className={`board-golden-name${isEditing ? ' editing' : ''}`}
+                              contentEditable={isEditing}
+                              suppressContentEditableWarning
+                              ref={isEditing ? editRef : undefined}
+                              onBlur={isEditing ? commitEdit : undefined}
+                              onKeyDown={isEditing ? onEditKeyDown : undefined}
+                              onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
+                            >
+                              {goldenChipLabel(item)}
+                            </div>
+                          </div>
+                        )}
+                        {isApercu && (
+                          <div className="board-table-inner">
+                            <div className="board-table-head">
+                              <div
+                                className={`board-table-title${isEditing ? ' editing' : ''}`}
+                                contentEditable={isEditing}
+                                suppressContentEditableWarning
+                                ref={isEditing ? editRef : undefined}
+                                onBlur={isEditing ? commitEdit : undefined}
+                                onKeyDown={isEditing ? onEditKeyDown : undefined}
+                                onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
+                              >
+                                {item.type === 'golden' ? goldenChipLabel(item) : item.text}
+                              </div>
+                              <div className="board-table-actions">
+                                {item.type === 'source' && (
+                                  <button
+                                    type="button"
+                                    className="board-choose"
+                                    onPointerDown={(ev) => ev.stopPropagation()}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation()
+                                      void chooseCsv(item.id)
+                                    }}
+                                  >
+                                    Choisir CSV
+                                  </button>
+                                )}
                                 <button
                                   type="button"
-                                  className="board-choose"
+                                  className={`board-zoom-btn${item.type === 'golden' ? ' primary' : ''}`}
+                                  data-testid={item.type === 'golden' ? 'agrandir-editer' : 'plus-zoom'}
                                   onPointerDown={(ev) => ev.stopPropagation()}
                                   onClick={(ev) => {
                                     ev.stopPropagation()
-                                    void chooseCsv(item.id)
+                                    openZoom(item.id)
                                   }}
                                 >
-                                  Choisir CSV
+                                  {item.type === 'golden' ? 'Agrandir / Éditer' : '+ Zoom'}
                                 </button>
-                              )}
-                              <button
-                                type="button"
-                                className={`board-zoom-btn${item.type === 'golden' ? ' primary' : ''}`}
-                                data-testid={item.type === 'golden' ? 'agrandir-editer' : 'plus-zoom'}
-                                onPointerDown={(ev) => ev.stopPropagation()}
-                                onClick={(ev) => {
-                                  ev.stopPropagation()
-                                  openZoom(item.id)
-                                }}
-                              >
-                                {item.type === 'golden' ? 'Agrandir / Éditer' : '+ Zoom'}
-                              </button>
+                              </div>
                             </div>
-                          </div>
-                          {grid && grid.length > 0 ? (
-                            <>
-                              <div className="board-table-scroll">
-                                <table className="board-mini-table" data-testid={item.type === 'golden' ? 'golden-grid' : 'source-grid'}>
-                                  <thead>
-                                    <tr>
-                                      {grid[0]?.map((cell, ci) => (
-                                        <th key={ci}>{cell}</th>
-                                      ))}
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {miniPreview(item.cells).slice(1).map((row, ri) => (
-                                      <tr key={ri} data-row={row[0]}>
-                                        {row.map((cell, ci) => (
-                                          <td key={ci}>{cell}</td>
+                            {grid && grid.length > 0 ? (
+                              <>
+                                <div className="board-table-scroll">
+                                  <table
+                                    className="board-mini-table"
+                                    data-testid={item.type === 'golden' ? 'golden-grid' : 'source-grid'}
+                                  >
+                                    <thead>
+                                      <tr>
+                                        {headers.map((cell, ci) => (
+                                          <th key={ci}>{cell}</th>
                                         ))}
                                       </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                              <div className="board-table-foot">
-                                <span>
-                                  {rowCountOf(item.cells)} lignes
-                                  {item.type === 'golden'
-                                    ? ` · ${item.lostRows ?? 0} ligne${(item.lostRows ?? 0) === 1 ? '' : 's'} perdue${(item.lostRows ?? 0) === 1 ? '' : 's'}`
-                                    : ' · Source'}
-                                </span>
-                                {(item.lostRows ?? 0) === 0 && item.type === 'golden' && (
-                                  <span className="board-zero-loss" data-testid="zero-loss">
-                                    0 ligne perdue
+                                    </thead>
+                                    <tbody>
+                                      {miniPreview(item.cells)
+                                        .slice(1)
+                                        .map((row, ri) => {
+                                          const isProv =
+                                            item.type === 'golden' &&
+                                            provenanceKpiId != null &&
+                                            provenanceRows.includes(ri)
+                                          return (
+                                          <tr
+                                            key={ri}
+                                            data-row={row[0]}
+                                            data-provenance={isProv ? '1' : undefined}
+                                            className={isProv ? 'provenance-row' : undefined}
+                                          >
+                                            {row.map((cell, ci) => (
+                                              <td key={ci} className={cellClass(headers[ci] ?? '', cell)}>
+                                                {cell}
+                                              </td>
+                                            ))}
+                                          </tr>
+                                          )
+                                        })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                                <div className="board-table-foot">
+                                  <span>
+                                    {rowCountOf(item.cells)} lignes
+                                    {item.type === 'golden'
+                                      ? ` · ${item.lostRows ?? 0} ligne${(item.lostRows ?? 0) === 1 ? '' : 's'} perdue${(item.lostRows ?? 0) === 1 ? '' : 's'}`
+                                      : ' · Source'}
                                   </span>
-                                )}
-                              </div>
-                            </>
-                          ) : (
-                            <div className="board-empty-grid">Choisir CSV</div>
-                          )}
-                        </div>
-                      )}
-                      {item.error && (
-                        <div className="board-source-error" data-testid="source-error">
-                          {item.error}
-                        </div>
-                      )}
-                      {item.stale && (
-                        <button
-                          type="button"
-                          className="board-stale"
-                          data-testid="source-stale"
-                          onPointerDown={(ev) => ev.stopPropagation()}
-                          onClick={(ev) => {
-                            ev.stopPropagation()
-                            if (item.type === 'source') void reloadSource(item.id)
-                          }}
-                        >
-                          {item.type === 'source' ? 'fichier modifié' : 'obsolète'}
-                        </button>
-                      )}
-                      {item.type === 'kpi' && (
-                        <div className="board-kpi-inner">
-                          <div
-                            className={`board-kpi-title${isEditing ? ' editing' : ''}`}
-                            contentEditable={isEditing}
-                            suppressContentEditableWarning
-                            ref={isEditing ? editRef : undefined}
-                            onBlur={isEditing ? commitEdit : undefined}
-                            onKeyDown={isEditing ? onEditKeyDown : undefined}
-                            onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
-                          >
-                            {item.text}
+                                  {item.type === 'golden' && (item.lostRows ?? 0) === 0 && (
+                                    <span className="board-zero-loss" data-testid="zero-loss">
+                                      0 ligne perdue
+                                    </span>
+                                  )}
+                                </div>
+                              </>
+                            ) : (
+                              <div className="board-empty-grid">Choisir CSV</div>
+                            )}
                           </div>
-                          <div
-                            className={`board-kpi-measure${provenanceKpiId === item.id ? ' is-provenance' : ''}`}
-                            data-testid="kpi-measure"
-                            data-provenance={provenanceKpiId === item.id ? '1' : undefined}
-                            title="1 clic — provenance des lignes"
+                        )}
+                        {item.error && (
+                          <div className="board-source-error" data-testid="source-error">
+                            {item.error}
+                          </div>
+                        )}
+                        {item.stale && (
+                          <button
+                            type="button"
+                            className="board-stale"
+                            data-testid="source-stale"
                             onPointerDown={(ev) => ev.stopPropagation()}
                             onClick={(ev) => {
                               ev.stopPropagation()
-                              toggleKpiProvenance(item)
+                              if (item.type === 'source') void reloadSource(item.id)
                             }}
                           >
-                            {item.measure ?? '—'}
-                          </div>
-                          {provenanceKpiId === item.id && (
-                            <div className="board-kpi-provenance" data-testid="kpi-provenance">
-                              Traçabilité 1 clic
-                            </div>
-                          )}
-                          <div
-                            className="board-kpi-picker"
-                            data-testid="kpi-picker"
-                            onPointerDown={(ev) => ev.stopPropagation()}
-                          >
-                            <select
-                              aria-label="Agrégat"
-                              value={item.kpiAgg ?? 'mean'}
-                              onChange={(ev) => {
-                                const value = ev.target.value
-                                if (isKpiAgg(value)) setKpiPicker(item.id, { kpiAgg: value })
-                              }}
+                            {item.type === 'source' ? 'fichier modifié' : 'obsolète'}
+                          </button>
+                        )}
+                        {item.type === 'kpi' && (
+                          <div className="board-kpi-inner">
+                            <div
+                              className={`board-kpi-title${isEditing ? ' editing' : ''}`}
+                              contentEditable={isEditing}
+                              suppressContentEditableWarning
+                              ref={isEditing ? editRef : undefined}
+                              onBlur={isEditing ? commitEdit : undefined}
+                              onKeyDown={isEditing ? onEditKeyDown : undefined}
+                              onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
                             >
-                              {KPI_AGGS.map((agg) => (
-                                <option key={agg} value={agg}>
-                                  {KPI_AGG_LABELS[agg]}
-                                </option>
-                              ))}
-                            </select>
-                            {item.kpiAgg === 'ratio' ? (
-                              <>
-                                <select
-                                  aria-label="Numérateur"
-                                  value={item.kpiNumerator ?? ''}
-                                  onChange={(ev) => setKpiPicker(item.id, { kpiNumerator: ev.target.value })}
-                                >
-                                  <option value="">—</option>
-                                  {kpiCols.map((col) => (
-                                    <option key={`n-${col}`} value={col}>
-                                      {col}
-                                    </option>
-                                  ))}
-                                </select>
-                                <span className="board-kpi-ratio-sep">/</span>
-                                <select
-                                  aria-label="Dénominateur"
-                                  value={item.kpiDenominator ?? ''}
-                                  onChange={(ev) => setKpiPicker(item.id, { kpiDenominator: ev.target.value })}
-                                >
-                                  <option value="">—</option>
-                                  {kpiCols.map((col) => (
-                                    <option key={`d-${col}`} value={col}>
-                                      {col}
-                                    </option>
-                                  ))}
-                                </select>
-                              </>
-                            ) : (
-                              <select
-                                aria-label="Colonne"
-                                value={item.kpiColumn ?? ''}
-                                onChange={(ev) => setKpiPicker(item.id, { kpiColumn: ev.target.value })}
+                              {item.text.startsWith('KPI') ? item.text : `KPI · ${item.text}`}
+                            </div>
+                            <div className="board-kpi-measure-row">
+                              <div
+                                className={`board-kpi-measure${provenanceKpiId === item.id ? ' is-provenance' : ''}`}
+                                data-testid="kpi-measure"
+                                data-provenance={provenanceKpiId === item.id ? '1' : undefined}
+                                title="1 clic — provenance des lignes"
+                                onPointerDown={(ev) => ev.stopPropagation()}
+                                onClick={(ev) => {
+                                  ev.stopPropagation()
+                                  toggleKpiProvenance(item)
+                                }}
                               >
-                                <option value="">—</option>
-                                {kpiCols.map((col) => (
-                                  <option key={col} value={col}>
-                                    {col}
+                                {item.measure ?? '—'}
+                              </div>
+                              <span className="board-kpi-formula" data-testid="kpi-formula">
+                                {kpiFormulaLabel(item)}
+                              </span>
+                            </div>
+                            <div className="board-kpi-caption" data-testid="kpi-provenance">
+                              {provenanceKpiId === item.id
+                                ? `Cliquer sur le chiffre surligne les ${provenanceRows.length} lignes sources · Traçabilité 1 clic · 0 cellule ignorée`
+                                : 'Cliquer sur le chiffre surligne les lignes sources · Traçabilité 1 clic · 0 cellule ignorée'}
+                            </div>
+                            <div
+                              className="board-kpi-picker"
+                              data-testid="kpi-picker"
+                              onPointerDown={(ev) => ev.stopPropagation()}
+                            >
+                              <select
+                                aria-label="Agrégat"
+                                value={item.kpiAgg ?? 'mean'}
+                                onChange={(ev) => {
+                                  const value = ev.target.value
+                                  if (isKpiAgg(value)) setKpiPicker(item.id, { kpiAgg: value })
+                                }}
+                              >
+                                {KPI_AGGS.map((agg) => (
+                                  <option key={agg} value={agg}>
+                                    {KPI_AGG_LABELS[agg]}
                                   </option>
                                 ))}
                               </select>
-                            )}
+                              {item.kpiAgg === 'ratio' ? (
+                                <>
+                                  <select
+                                    aria-label="Numérateur"
+                                    value={item.kpiNumerator ?? ''}
+                                    onChange={(ev) => setKpiPicker(item.id, { kpiNumerator: ev.target.value })}
+                                  >
+                                    <option value="">—</option>
+                                    {kpiCols.map((col) => (
+                                      <option key={`n-${col}`} value={col}>
+                                        {col}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <span className="board-kpi-ratio-sep">/</span>
+                                  <select
+                                    aria-label="Dénominateur"
+                                    value={item.kpiDenominator ?? ''}
+                                    onChange={(ev) => setKpiPicker(item.id, { kpiDenominator: ev.target.value })}
+                                  >
+                                    <option value="">—</option>
+                                    {kpiCols.map((col) => (
+                                      <option key={`d-${col}`} value={col}>
+                                        {col}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </>
+                              ) : (
+                                <select
+                                  aria-label="Colonne"
+                                  value={item.kpiColumn ?? ''}
+                                  onChange={(ev) => setKpiPicker(item.id, { kpiColumn: ev.target.value })}
+                                >
+                                  <option value="">—</option>
+                                  {kpiCols.map((col) => (
+                                    <option key={col} value={col}>
+                                      {col}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
                           </div>
-                          <Sparkline
-                            values={item.spark ?? [20, 28, 24, 35, 30, 42]}
-                            kind={item.chartKind === 'bars' ? 'bars' : 'spark'}
-                          />
-                        </div>
-                      )}
-                      {item.type === 'chart' && (
-                        <div className="board-chart-inner" data-testid="board-chart">
-                          <div
-                            className={`board-kpi-title${isEditing ? ' editing' : ''}`}
-                            contentEditable={isEditing}
-                            suppressContentEditableWarning
-                            ref={isEditing ? editRef : undefined}
-                            onBlur={isEditing ? commitEdit : undefined}
-                            onKeyDown={isEditing ? onEditKeyDown : undefined}
-                            onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
-                          >
-                            {item.text}
+                        )}
+                        {item.type === 'chart' && (
+                          <div className="board-chart-inner" data-testid="board-chart">
+                            <div
+                              className={`board-kpi-title${isEditing ? ' editing' : ''}`}
+                              contentEditable={isEditing}
+                              suppressContentEditableWarning
+                              ref={isEditing ? editRef : undefined}
+                              onBlur={isEditing ? commitEdit : undefined}
+                              onKeyDown={isEditing ? onEditKeyDown : undefined}
+                              onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
+                            >
+                              {item.text.toUpperCase().startsWith('GRAPHE')
+                                ? item.text
+                                : `GRAPHE · ${item.text}`}
+                            </div>
+                            <div
+                              className="board-chart-selector"
+                              onPointerDown={(ev) => ev.stopPropagation()}
+                            >
+                              <select
+                                className="board-chart-select"
+                                data-testid="chart-kind-select"
+                                aria-label="Type de graphe"
+                                value={chartKind}
+                                onChange={(ev) => {
+                                  const v = ev.target.value
+                                  if (isChartKind(v)) {
+                                    applyItems(
+                                      itemsRef.current.map((it) =>
+                                        it.id === item.id
+                                          ? {
+                                              ...it,
+                                              chartKind: v,
+                                              text: `Graphe · ${CHART_KIND_LABELS[v]}`,
+                                            }
+                                          : it,
+                                      ),
+                                    )
+                                  }
+                                }}
+                              >
+                                {CHART_KINDS.map((k, i) => (
+                                  <option key={k} value={k}>
+                                    {CHART_KIND_LABELS[k]} ({i + 1} / 10)
+                                  </option>
+                                ))}
+                              </select>
+                              <span data-testid="chart-kind-index" hidden>
+                                {chartKindIndex(chartKind)} / 10
+                              </span>
+                            </div>
+                            <ChartSvg series={item.chartSeries} />
                           </div>
-                          <div
-                            className="board-chart-selector"
-                            onPointerDown={(ev) => ev.stopPropagation()}
-                          >
-                            <button type="button" aria-label="Chart précédent" onClick={() => cycleChartKind(item.id, -1)}>
-                              ‹
-                            </button>
-                            <span data-testid="chart-kind-index">
-                              {chartKindIndex(
-                                item.chartKind && isChartKind(String(item.chartKind))
-                                  ? (item.chartKind as ChartKind)
-                                  : CHART_KINDS[0],
-                              )}{' '}
-                              / 10 ·{' '}
-                              {CHART_KIND_LABELS[
-                                item.chartKind && isChartKind(String(item.chartKind))
-                                  ? (item.chartKind as ChartKind)
-                                  : CHART_KINDS[0]
-                              ]}
-                            </span>
-                            <button type="button" aria-label="Chart suivant" onClick={() => cycleChartKind(item.id, 1)}>
-                              ›
-                            </button>
-                          </div>
-                          <ChartSvg series={item.chartSeries} />
-                        </div>
-                      )}
-                      {item.type === 'arrow' && <div className="board-arrow-text">{item.text}</div>}
-                    </div>
-                  )
-                })}
+                        )}
+                        {item.type === 'arrow' && <div className="board-arrow-text">{item.text}</div>}
+                      </div>
+                    )
+                  })}
 
-                {comments.map((c) => {
-                  const target = items.find((i) => i.id === c.targetId)
-                  if (!target) return null
-                  return (
+                  {comments.map((c) => {
+                    const target = items.find((i) => i.id === c.targetId)
+                    if (!target) return null
+                    const left = Math.min(target.x + 12, canvasW - 220)
+                    const top = target.y + target.h + 10
+                    return (
+                      <div
+                        key={c.id}
+                        className="board-pinned-comment"
+                        data-testid="pinned-comment"
+                        style={{ left, top }}
+                      >
+                        <span className="author">{c.author}</span>
+                        {c.text}
+                      </div>
+                    )
+                  })}
+
+                  {marquee && (
                     <div
-                      key={c.id}
-                      className="board-pinned-comment"
-                      data-testid="pinned-comment"
-                      style={{ left: target.x + target.w - 12, top: Math.max(0, target.y - 8) }}
-                    >
-                      <span className="author">{c.author}</span>
-                      {c.text}
-                    </div>
-                  )
-                })}
-
-                {marquee && (
-                  <div
-                    className="board-marquee"
-                    style={{
-                      left: marquee.x,
-                      top: marquee.y,
-                      width: marquee.w,
-                      height: marquee.h,
-                    }}
-                  />
-                )}
+                      className="board-marquee"
+                      style={{
+                        left: marquee.x,
+                        top: marquee.y,
+                        width: marquee.w,
+                        height: marquee.h,
+                      }}
+                    />
+                  )}
+                </div>
               </div>
             </div>
           </div>

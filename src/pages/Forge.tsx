@@ -12,7 +12,7 @@ import {
   type BoardItem,
   type Connector,
 } from '../board/model.ts'
-import { Footer, FORGE_TOOLS, Shell3, WhatIveDone } from '../components/Shell'
+import { Footer, FORGE_TOOLS, Shell3, Tools, WhatIveDone } from '../components/Shell'
 import { engineDispatch } from '../engine/index.ts'
 import type { ForgeRequest } from '../engine/types.ts'
 import { allocId, getWorkspace, workspaceTables } from '../workspace/store.ts'
@@ -122,6 +122,11 @@ export default function Forge() {
   const anchorRef = useRef<Sel | null>(null)
   const draggingRef = useRef(false)
   const [dragging, setDragging] = useState(false)
+  const [forgeTool, setForgeTool] = useState<string>('Select')
+  const [aiJournal, setAiJournal] = useState<{ title: string; detail: string } | null>({
+    title: 'Filtrer Km > 100',
+    detail: 'Proposition déterministe (fixture) — accepter applique le filtre sur la feuille active.',
+  })
 
   const scope = active?.text ?? 'Forge'
 
@@ -550,12 +555,13 @@ export default function Forge() {
   const isMultiRange = Boolean(bounds && (bounds.r0 !== bounds.r1 || bounds.c0 !== bounds.c1))
 
   const onForgeTool = (t: string) => {
+    setForgeTool(t)
     if (t === 'Select') {
       setShowFilter(false)
       return
     }
     if (t === 'Filter') {
-      setShowFilter((v) => !v)
+      setShowFilter(true)
       return
     }
     if (t === 'Sort') {
@@ -576,7 +582,7 @@ export default function Forge() {
     }
   }
 
-  const forgeActiveTool = showFilter ? 'Filter' : 'Select'
+  const forgeActiveTool = showFilter && forgeTool === 'Filter' ? 'Filter' : forgeTool
 
   const widItems = log.slice(0, 12).map((entry) => ({
     id: entry.id,
@@ -589,199 +595,271 @@ export default function Forge() {
 
   return (
     <Shell3
-      toolProps={{
-        variant: 'forge',
-        tools: FORGE_TOOLS,
-        active: forgeActiveTool,
-        onSelect: onForgeTool,
-      }}
+      hideTools
       center={
-        <section className="panel">
-          <div className="panel-title forge-title-row">
-            <span>MODE ZOOM · {active?.text ?? 'Forge'} (édition directe)</span>
+        <section className="panel forge-zoom" data-testid="forge-zoom">
+          <div className="forge-zoom-header">
+            <div className="forge-zoom-title" data-testid="forge-zoom-title">
+              MODE ZOOM · {active?.text ?? 'Feuille propre'} (édition directe)
+            </div>
+            <Tools
+              pill
+              variant="forge"
+              tools={FORGE_TOOLS}
+              active={forgeActiveTool}
+              onSelect={onForgeTool}
+            />
             <button
               type="button"
-              className="btn forge-back-btn"
+              className="forge-back-btn"
               data-testid="retour-canevas"
               onClick={() => navigate('/board')}
             >
               ← Retour au canevas
             </button>
           </div>
-          <div className="lab-toolbar">
-            <div className="file-tabs">
-              {forgeTables.map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  className={`file-tab${f.id === activeIdResolved ? ' active' : ''}`}
-                  onClick={() => switchFile(f.id)}
-                >
-                  {f.text}
+          <div className="forge-zoom-body">
+            <div className="forge-zoom-sheet">
+              <div className="lab-toolbar">
+                <div className="file-tabs">
+                  {forgeTables.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className={`file-tab${f.id === activeIdResolved ? ' active' : ''}`}
+                      onClick={() => switchFile(f.id)}
+                    >
+                      {f.text}
+                    </button>
+                  ))}
+                </div>
+                <button className="btn" type="button" onClick={() => void addFile()} title="Ajouter path/fichier">
+                  Ajouter path/fichier
                 </button>
-              ))}
-            </div>
-            <button className="btn" type="button" onClick={() => void addFile()} title="Ajouter path/fichier">
-              Ajouter path/fichier
-            </button>
-          </div>
-          {!active ? (
-            <div className="status-strip">
-              Aucune Source/Golden — importez un CSV sur le Board ou via Ajouter path/fichier
-            </div>
-          ) : (
-            <>
-              <div className="formula-bar">
-                <span className="fx">fx</span>
-                <span className="cell-ref">
-                  {selectedLive ? cellRef(selectedLive.r, selectedLive.c) : '—'}
-                </span>
-                {isMultiRange && bounds && (
-                  <span className="range-ref">
-                    {cellRef(bounds.r0, bounds.c0)}:{cellRef(bounds.r1, bounds.c1)}
-                  </span>
-                )}
-                <input
-                  value={barText}
-                  onChange={(e) => {
-                    setBarText(e.target.value)
-                    barTextRef.current = e.target.value
-                  }}
-                  onKeyDown={onBarKey}
-                  onBlur={onBarBlur}
-                  aria-label="Formula bar"
-                />
               </div>
-              {statusMsg && <div className="status-strip">{statusMsg}</div>}
-              <div className="grid-wrap">
-                <table className={`sheet${dragging ? ' is-dragging' : ''}`}>
-                  <thead>
-                    <tr>
-                      <th className="corner" />
-                      {headers.map((_, ci) => (
-                        <th
-                          key={`L-${ci}`}
-                          className={`col-letter${bounds && ci >= bounds.c0 && ci <= bounds.c1 ? ' in-sel' : ''}`}
-                          onMouseDown={(e) => onColLetterMouseDown(e, ci)}
-                        >
-                          {colLetter(ci)}
-                        </th>
-                      ))}
-                    </tr>
-                    <tr>
-                      <th className="corner" />
-                      {headers.map((label, ci) => (
-                        <th
-                          key={`H-${ci}`}
-                          className={`col-head${bounds && ci >= bounds.c0 && ci <= bounds.c1 ? ' in-sel' : ''}`}
-                          onMouseDown={(e) => onColLetterMouseDown(e, ci)}
-                          onDoubleClick={(e) => {
-                            e.preventDefault()
-                            doSort(ci, 'asc')
-                          }}
-                        >
-                          {label}
-                        </th>
-                      ))}
-                    </tr>
-                    {showFilter && (
-                      <tr className="filter-row">
-                        <th className="corner" />
-                        {headers.map((_, ci) => (
-                          <th key={`F-${ci}`}>
-                            <input
-                              className="filter-input"
-                              placeholder="contains…"
-                              value={filters[ci] ?? ''}
-                              onChange={(e) =>
-                                setFilters((prev) => ({ ...prev, [ci]: e.target.value }))
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') applyFilters()
-                              }}
-                            />
-                          </th>
-                        ))}
-                      </tr>
+              {!active ? (
+                <div className="status-strip">
+                  Aucune Source/Golden — importez un CSV sur le Board ou via Ajouter path/fichier
+                </div>
+              ) : (
+                <>
+                  <div className="formula-bar">
+                    <span className="fx">fx</span>
+                    <span className="cell-ref">
+                      {selectedLive ? cellRef(selectedLive.r, selectedLive.c) : '—'}
+                    </span>
+                    {isMultiRange && bounds && (
+                      <span className="range-ref">
+                        {cellRef(bounds.r0, bounds.c0)}:{cellRef(bounds.r1, bounds.c1)}
+                      </span>
                     )}
-                  </thead>
-                  <tbody>
-                    {displayRows.map(({ row, i: dataIndex, id }) => {
-                      const rowInSel = Boolean(bounds && dataIndex >= bounds.r0 && dataIndex <= bounds.r1)
-                      const isProv = highlightRows?.has(dataIndex)
-                      return (
-                        <tr key={id} className={isProv ? 'provenance-row' : undefined} data-provenance={isProv ? '1' : undefined}>
-                          <td
-                            className={`rownum${rowInSel ? ' in-sel' : ''}`}
-                            onMouseDown={(e) => onRowNumMouseDown(e, dataIndex)}
-                          >
-                            {dataIndex + 1}
-                          </td>
-                          {headers.map((_, ci) => {
-                            const isSel = selectedLive?.r === dataIndex && selectedLive?.c === ci
-                            const inRange = Boolean(
-                              bounds &&
-                                dataIndex >= bounds.r0 &&
-                                dataIndex <= bounds.r1 &&
-                                ci >= bounds.c0 &&
-                                ci <= bounds.c1 &&
-                                isMultiRange,
-                            )
-                            return (
-                              <td
-                                key={ci}
-                                className={[isSel ? 'selected' : '', inRange ? 'in-range' : '']
-                                  .filter(Boolean)
-                                  .join(' ')}
-                                onMouseDown={(e) => {
-                                  if (e.button !== 0) return
-                                  e.preventDefault()
-                                  onCellMouseDown(e, dataIndex, ci)
-                                }}
-                                onMouseEnter={() => onCellMouseEnter(dataIndex, ci)}
-                              >
-                                {fmtCell(row[ci] ?? '')}
-                              </td>
-                            )
-                          })}
+                    <input
+                      value={barText}
+                      onChange={(e) => {
+                        setBarText(e.target.value)
+                        barTextRef.current = e.target.value
+                      }}
+                      onKeyDown={onBarKey}
+                      onBlur={onBarBlur}
+                      aria-label="Formula bar"
+                    />
+                  </div>
+                  {statusMsg && <div className="status-strip">{statusMsg}</div>}
+                  <div className="grid-wrap">
+                    <table className={`sheet${dragging ? ' is-dragging' : ''}`} data-testid="forge-sheet">
+                      <thead>
+                        <tr>
+                          <th className="corner" />
+                          {headers.map((_, ci) => (
+                            <th
+                              key={`L-${ci}`}
+                              className={`col-letter${bounds && ci >= bounds.c0 && ci <= bounds.c1 ? ' in-sel' : ''}`}
+                              onMouseDown={(e) => onColLetterMouseDown(e, ci)}
+                            >
+                              {colLetter(ci)}
+                            </th>
+                          ))}
                         </tr>
-                      )
-                    })}
-                    {displayRows.length === 0 && (
-                      <tr>
-                        <td className="rownum">—</td>
-                        <td colSpan={Math.max(1, headers.length)} style={{ color: 'var(--muted)', padding: 12 }}>
-                          {headers.length === 0 ? 'Empty table' : 'No rows match filters'}
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              {showFilter && (
-                <div className="filter-actions">
-                  <button className="btn primary" type="button" onClick={applyFilters}>
-                    Apply
-                  </button>
-                  <button className="btn" type="button" onClick={clearFilters}>
-                    Clear
-                  </button>
+                        <tr>
+                          <th className="corner" />
+                          {headers.map((label, ci) => (
+                            <th
+                              key={`H-${ci}`}
+                              className={`col-head${bounds && ci >= bounds.c0 && ci <= bounds.c1 ? ' in-sel' : ''}`}
+                              onMouseDown={(e) => onColLetterMouseDown(e, ci)}
+                              onDoubleClick={(e) => {
+                                e.preventDefault()
+                                doSort(ci, 'asc')
+                              }}
+                            >
+                              {label}
+                            </th>
+                          ))}
+                        </tr>
+                        {showFilter && (
+                          <tr className="filter-row">
+                            <th className="corner" />
+                            {headers.map((_, ci) => (
+                              <th key={`F-${ci}`}>
+                                <input
+                                  className="filter-input"
+                                  placeholder="contains…"
+                                  value={filters[ci] ?? ''}
+                                  onChange={(e) =>
+                                    setFilters((prev) => ({ ...prev, [ci]: e.target.value }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') applyFilters()
+                                  }}
+                                />
+                              </th>
+                            ))}
+                          </tr>
+                        )}
+                      </thead>
+                      <tbody>
+                        {displayRows.map(({ row, i: dataIndex, id }) => {
+                          const rowInSel = Boolean(bounds && dataIndex >= bounds.r0 && dataIndex <= bounds.r1)
+                          const isProv = highlightRows?.has(dataIndex)
+                          const statusIdx = headers.findIndex((h) => /statut|status/i.test(h))
+                          const statusVal = statusIdx >= 0 ? (row[statusIdx] ?? '') : ''
+                          const ifWarn =
+                            /à vérifier|a verifier|warn|ko/i.test(statusVal) ||
+                            (statusIdx < 0 &&
+                              headers.some((h, hi) => /€\/km|eur\/km|cout.*km/i.test(h) && parseFloat((row[hi] ?? '').replace(',', '.')) > 1.3))
+                          return (
+                            <tr
+                              key={id}
+                              className={[isProv ? 'provenance-row' : '', ifWarn ? 'if-warn' : '']
+                                .filter(Boolean)
+                                .join(' ') || undefined}
+                              data-provenance={isProv ? '1' : undefined}
+                              data-if-warn={ifWarn ? '1' : undefined}
+                            >
+                              <td
+                                className={`rownum${rowInSel ? ' in-sel' : ''}`}
+                                onMouseDown={(e) => onRowNumMouseDown(e, dataIndex)}
+                              >
+                                {dataIndex + 1}
+                              </td>
+                              {headers.map((label, ci) => {
+                                const isSel = selectedLive?.r === dataIndex && selectedLive?.c === ci
+                                const inRange = Boolean(
+                                  bounds &&
+                                    dataIndex >= bounds.r0 &&
+                                    dataIndex <= bounds.r1 &&
+                                    ci >= bounds.c0 &&
+                                    ci <= bounds.c1 &&
+                                    isMultiRange,
+                                )
+                                const isStatus = /statut|status/i.test(label)
+                                const isComputed = /\/|€\/km|ratio/i.test(label)
+                                const statusClass = isStatus
+                                  ? /ok|valid/i.test(row[ci] ?? '')
+                                    ? 'status-ok'
+                                    : /vérif|warn|ko/i.test(row[ci] ?? '')
+                                      ? 'status-warn'
+                                      : ''
+                                  : ''
+                                return (
+                                  <td
+                                    key={ci}
+                                    className={[
+                                      isSel ? 'selected' : '',
+                                      inRange ? 'in-range' : '',
+                                      isComputed ? 'is-computed' : '',
+                                      statusClass,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' ')}
+                                    onMouseDown={(e) => {
+                                      if (e.button !== 0) return
+                                      e.preventDefault()
+                                      onCellMouseDown(e, dataIndex, ci)
+                                    }}
+                                    onMouseEnter={() => onCellMouseEnter(dataIndex, ci)}
+                                  >
+                                    {fmtCell(row[ci] ?? '')}
+                                  </td>
+                                )
+                              })}
+                            </tr>
+                          )
+                        })}
+                        {displayRows.length === 0 && (
+                          <tr>
+                            <td className="rownum">—</td>
+                            <td colSpan={Math.max(1, headers.length)} style={{ color: 'var(--muted)', padding: 12 }}>
+                              {headers.length === 0 ? 'Empty table' : 'No rows match filters'}
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                  {showFilter && (
+                    <div className="filter-actions">
+                      <button className="btn primary" type="button" onClick={applyFilters}>
+                        Apply
+                      </button>
+                      <button className="btn" type="button" onClick={clearFilters}>
+                        Clear
+                      </button>
+                    </div>
+                  )}
+                  <div className="forge-zoom-note">
+                    Toute modification ici met aussitôt à jour les flèches, le KPI et le graphe sur le canevas.
+                  </div>
+                </>
+              )}
+            </div>
+            <aside className="forge-journal-wrap">
+              <WhatIveDone
+                journal
+                scope={scope}
+                day={dayLabel}
+                items={widItems}
+                onUndo={(id) => {
+                  if (undo(id)) setStatusMsg('Annulé')
+                }}
+              />
+              {aiJournal && (
+                <div className="ai-journal-card" data-testid="ai-journal-proposal">
+                  <h4>IA · Proposition : {aiJournal.title}</h4>
+                  <p>{aiJournal.detail}</p>
+                  <div className="ai-journal-actions">
+                    <button
+                      type="button"
+                      className="accept"
+                      data-testid="ai-accept"
+                      onClick={() => {
+                        setShowFilter(true)
+                        setAiJournal(null)
+                        pushLog('IA · Filtrer Km > 100 (accepté)')
+                        setStatusMsg('Proposition acceptée')
+                      }}
+                    >
+                      Accepter
+                    </button>
+                    <button
+                      type="button"
+                      className="refuse"
+                      data-testid="ai-refuse"
+                      onClick={() => {
+                        setAiJournal(null)
+                        pushLog('IA · Proposition refusée')
+                      }}
+                    >
+                      Refuser
+                    </button>
+                  </div>
                 </div>
               )}
-            </>
-          )}
+            </aside>
+          </div>
         </section>
       }
-      wid={
-        <WhatIveDone
-          scope={scope}
-          day={dayLabel}
-          items={widItems}
-          onUndo={(id) => {
-            if (undo(id)) setStatusMsg('Annulé')
-          }}
-        />
-      }
+      wid={<div />}
       footer={
         <Footer
           placeholder="Demande à l'IA une action sur les données…"

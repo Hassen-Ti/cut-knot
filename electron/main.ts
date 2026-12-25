@@ -201,7 +201,7 @@ function registerBridge() {
 async function createWindow() {
   const win = new BrowserWindow({
     title: 'Cut Knot',
-    width: 1400,
+    width: 1440,
     height: 900,
     minWidth: 960,
     minHeight: 640,

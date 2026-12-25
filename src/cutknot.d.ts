@@ -8,6 +8,7 @@ import type { PinnedComment } from './engine/project'
 
 export type CutKnotBoardTestApi = {
   getState: () => { items: BoardItem[]; connectors: Connector[]; comments: PinnedComment[] }
+  getLog: () => Array<{ id: string; t: string; a: string; state?: string }>
   loadFromPath: (id: string, filePath: string) => Promise<void>
   loadFromText: (id: string, fileName: string, text: string) => void
   createSource: (x: number, y: number) => string
@@ -27,6 +28,7 @@ export type CutKnotBoardTestApi = {
   saveProjectJson: () => string
   loadProjectJson: (json: string) => void
   zoomToForge: (id: string) => void
+  zoomToFit: () => void
   reset: () => void
   /** Simulated AI accept for harness (deterministic fixture, no live Groq). */
   acceptSimulatedProposal: (
