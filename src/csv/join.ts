@@ -1,3 +1,4 @@
+import type { JoinFanout } from './fanout.ts'
 import { formatMeasure } from './kpi.ts'
 import { isNumericColumn, parseNumber } from './numbers.ts'
 
@@ -43,6 +44,10 @@ export type LeftJoinResult = {
   aggregatedRightRows: number
   /** Right-side rows that had no match in the left table. */
   orphanRightRows: number
+  /** Left rows that received a copy of a right row already matched by an earlier row. */
+  repeatedLeftRows: number
+  /** Columns whose values repeat, for aggregations. Includes the left table's own fan-out. */
+  fanout?: JoinFanout[]
 }
 
 function mergeNonNumeric(values: string[]): string {
@@ -126,23 +131,45 @@ export function joinOrphanLog(sourceName: string, orphanRightRows: number): stri
   return `Join with ${sourceName}: ${orphanRightRows} ${noun}`
 }
 
+export function joinFanoutLog(
+  sourceName: string,
+  key: JoinKey | null,
+  repeatedLeftRows: number,
+): string | undefined {
+  if (!key || repeatedLeftRows <= 0) return undefined
+  const noun = repeatedLeftRows === 1 ? 'ligne reçoit une copie' : 'lignes reçoivent une copie'
+  return `Join with ${sourceName}: clé « ${key.leftKey} » répétée, ${repeatedLeftRows} ${noun}, comptée une seule fois dans les calculs`
+}
+
 /**
  * Left-join on the shared key. Right-side duplicate keys are aggregated first
  * so Golden keeps exactly one row per left row.
  * 
  * Blank keys NEVER join, even if both sides have blank keys.
  */
-export function leftJoin(left: string[][], right: string[][]): LeftJoinResult {
-  if (left.length === 0) return { cells: left, key: null, aggregatedRightRows: 0, orphanRightRows: 0 }
+export function leftJoin(
+  left: string[][],
+  right: string[][],
+  leftFanout?: JoinFanout[],
+): LeftJoinResult {
+  const unjoined: LeftJoinResult = {
+    cells: left,
+    key: null,
+    aggregatedRightRows: 0,
+    orphanRightRows: 0,
+    repeatedLeftRows: 0,
+    fanout: leftFanout,
+  }
+  if (left.length === 0) return unjoined
   const leftHeaders = left[0] ?? []
   const rightHeaders = right[0] ?? []
   const key = findJoinKey(leftHeaders, rightHeaders)
-  if (!key) return { cells: left, key: null, aggregatedRightRows: 0, orphanRightRows: 0 }
+  if (!key) return unjoined
 
   const leftKeyIdx = leftHeaders.indexOf(key.leftKey)
   const rightKeyIdx = rightHeaders.indexOf(key.rightKey)
   if (leftKeyIdx < 0 || rightKeyIdx < 0) {
-    return { cells: left, key: null, aggregatedRightRows: 0, orphanRightRows: 0 }
+    return unjoined
   }
 
   const { rows: rightRows, aggregatedRightRows } = aggregateRightByKey(right, rightKeyIdx)
@@ -170,13 +197,26 @@ export function leftJoin(left: string[][], right: string[][]): LeftJoinResult {
     if (!leftKeys.has(raw)) orphanRightRows++
   }
 
+  let repeatedLeftRows = 0
+  const matchedKeys = new Set<string>()
   const out: string[][] = [outHeaders]
   for (const row of left.slice(1)) {
     const keyVal = joinKeyValue(row[leftKeyIdx] ?? '')
     const match = keyVal === '' ? undefined : rightIndex.get(keyVal)
+    if (match) {
+      if (matchedKeys.has(keyVal)) repeatedLeftRows++
+      matchedKeys.add(keyVal)
+    }
     const extra = rightExtra.map((col) => match?.[col.index] ?? '')
     const padded = leftHeaders.map((_, i) => row[i] ?? '')
     out.push([...padded, ...extra])
   }
-  return { cells: out, key, aggregatedRightRows, orphanRightRows }
+
+  // A right header that also exists on the left resolves to the left column: not a copy.
+  const columns = rightExtra.map((col) => col.header).filter((h) => !leftHeaders.includes(h))
+  const fanout =
+    repeatedLeftRows > 0 && columns.length > 0
+      ? [...(leftFanout ?? []), { key: key.leftKey, columns }]
+      : leftFanout
+  return { cells: out, key, aggregatedRightRows, orphanRightRows, repeatedLeftRows, fanout }
 }

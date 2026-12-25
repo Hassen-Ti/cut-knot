@@ -1,6 +1,7 @@
 /** Deterministic engine that executes typed AI actions. AI never computes; engine does. */
 
-import { joinOrphanLog, leftJoin } from '../csv/join.ts'
+import { onceCounter, type JoinFanout } from '../csv/fanout.ts'
+import { joinFanoutLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
 import { computeKpi, formatMeasure, kpiSkippedWarning, type KpiSpec } from '../csv/kpi.ts'
 import { parseNumber } from '../csv/numbers.ts'
 import type { AiAction, CompareOperator, CreateKpiAction } from './actions.ts'
@@ -11,6 +12,8 @@ export type EngineContext = {
   /** Optional right table for join. */
   rightCells?: string[][]
   rightSourceName?: string
+  /** Columns of `cells` copied by an earlier join. */
+  fanout?: JoinFanout[]
 }
 
 export type EngineResult = {
@@ -20,6 +23,9 @@ export type EngineResult = {
   /** Present when create_kpi ran — Board creates the KPI item. */
   kpi?: CreateKpiAction & { measure: string; skippedWarning?: string }
   orphanLog?: string
+  /** Join only: copied columns of the new table, and the matching warning. */
+  fanout?: JoinFanout[]
+  fanoutLog?: string
 }
 
 /** Numeric when both sides parse as numbers; blank only equals blank (never 0). */
@@ -163,7 +169,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
         return { cells, affectedRows: 0, log: 'Join requires a right-side Source' }
       }
       const before = Math.max(0, cells.length - 1)
-      const joined = leftJoin(cells, right)
+      const joined = leftJoin(cells, right, ctx.fanout)
       const name = ctx.rightSourceName ?? action.rightSourceName ?? 'right'
       const orphanLog = joinOrphanLog(name, joined.orphanRightRows)
       const after = Math.max(0, joined.cells.length - 1)
@@ -174,6 +180,8 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
           joined.aggregatedRightRows > 0 ? `, ${joined.aggregatedRightRows} doublons agrégés` : ''
         }${joined.orphanRightRows > 0 ? `, ${joined.orphanRightRows} sans correspondance` : ''}`,
         orphanLog,
+        fanout: joined.fanout,
+        fanoutLog: joinFanoutLog(name, joined.key, joined.repeatedLeftRows),
       }
     }
 
@@ -234,7 +242,9 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
         }
         const groups = new Map<string, number>()
         const order: string[] = []
+        const once = onceCounter(headers, action.column, ctx.fanout)
         let skipped = 0
+        let repeated = 0
         for (const row of cells.slice(1)) {
           const key = row[gIdx] ?? ''
           const n = parseNumber(row[idx] ?? '')
@@ -246,7 +256,8 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
             groups.set(key, 0)
             order.push(key)
           }
-          groups.set(key, (groups.get(key) ?? 0) + n)
+          if (once(row)) groups.set(key, (groups.get(key) ?? 0) + n)
+          else repeated++
         }
         const outHeaders = [action.groupBy, `Somme_${action.column}`]
         const out: string[][] = [outHeaders]
@@ -258,11 +269,11 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
           affectedRows: out.length - 1,
           log: `SUM ${action.column} by ${action.groupBy}: ${out.length - 1} groups${
             skipped > 0 ? `, ${skipped} valeurs non numériques ignorées` : ''
-          }`,
+          }${repeated > 0 ? `, ${repeated} valeurs recopiées par la jointure non recomptées` : ''}`,
         }
       }
 
-      const result = computeKpi(cells, { agg: 'sum', column: action.column })
+      const result = computeKpi(cells, { agg: 'sum', column: action.column }, ctx.fanout)
       const measure = formatMeasure(result.value, 'sum')
       const warn = kpiSkippedWarning(result, { agg: 'sum', column: action.column })
       return {
@@ -320,7 +331,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
         numerator: action.numerator,
         denominator: action.denominator,
       }
-      const result = computeKpi(cells, spec)
+      const result = computeKpi(cells, spec, ctx.fanout)
       const measure = formatMeasure(result.value, action.agg)
       const warn = kpiSkippedWarning(result, spec)
       return {

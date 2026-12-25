@@ -1,6 +1,7 @@
 /** Deterministic Forge tools — same JSON contract Phase 2 will implement in Rust. */
 
 import { executeAction } from '../ai/engine.ts'
+import type { JoinFanout } from '../csv/fanout.ts'
 import { computeKpi, formatMeasure, kpiSkippedWarning } from '../csv/kpi.ts'
 import { executeGroupBy } from './groupby.ts'
 import type {
@@ -114,11 +115,15 @@ function runSort(cells: EngineTable, forge: ForgeSortRequest): EngineForgeRespon
   }
 }
 
-function runSum(cells: EngineTable, forge: ForgeSumRequest): EngineForgeResponse {
+function runSum(
+  cells: EngineTable,
+  forge: ForgeSumRequest,
+  fanout?: JoinFanout[],
+): EngineForgeResponse {
   const before = rowCount(cells)
   if (forge.groupBy) {
     const result = executeAction(
-      { cells },
+      { cells, fanout },
       { type: 'sum', column: forge.column, groupBy: forge.groupBy },
     )
     return {
@@ -133,7 +138,7 @@ function runSum(cells: EngineTable, forge: ForgeSumRequest): EngineForgeResponse
     }
   }
 
-  const kpi = computeKpi(cells, { agg: 'sum', column: forge.column })
+  const kpi = computeKpi(cells, { agg: 'sum', column: forge.column }, fanout)
   const measure = formatMeasure(kpi.value, 'sum')
   const warn = kpiSkippedWarning(kpi, { agg: 'sum', column: forge.column })
   return {
@@ -182,12 +187,20 @@ function runIf(cells: EngineTable, forge: ForgeIfRequest): EngineForgeResponse {
   }
 }
 
-function runGroupBy(cells: EngineTable, forge: ForgeGroupByRequest): EngineForgeResponse {
-  const result = executeGroupBy(cells, {
-    categoryColumn: forge.categoryColumn,
-    valueColumn: forge.valueColumn,
-    agg: forge.agg,
-  })
+function runGroupBy(
+  cells: EngineTable,
+  forge: ForgeGroupByRequest,
+  fanout?: JoinFanout[],
+): EngineForgeResponse {
+  const result = executeGroupBy(
+    cells,
+    {
+      categoryColumn: forge.categoryColumn,
+      valueColumn: forge.valueColumn,
+      agg: forge.agg,
+    },
+    fanout,
+  )
   return {
     op: 'forge',
     ok: true,
@@ -200,7 +213,11 @@ function runGroupBy(cells: EngineTable, forge: ForgeGroupByRequest): EngineForge
   }
 }
 
-export function executeForge(cells: EngineTable, forge: ForgeRequest): EngineForgeResponse {
+export function executeForge(
+  cells: EngineTable,
+  forge: ForgeRequest,
+  fanout?: JoinFanout[],
+): EngineForgeResponse {
   switch (forge.tool) {
     case 'Select':
       return runSelect(cells)
@@ -209,11 +226,11 @@ export function executeForge(cells: EngineTable, forge: ForgeRequest): EngineFor
     case 'Sort':
       return runSort(cells, forge)
     case 'SUM':
-      return runSum(cells, forge)
+      return runSum(cells, forge, fanout)
     case 'IF':
       return runIf(cells, forge)
     case 'GroupBy':
-      return runGroupBy(cells, forge)
+      return runGroupBy(cells, forge, fanout)
     default: {
       const _exhaustive: never = forge
       return _exhaustive

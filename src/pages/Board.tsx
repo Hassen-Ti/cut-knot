@@ -462,6 +462,7 @@ export default function Board() {
     const result = engineDispatch({
       op: 'ai_action',
       cells: target.cells,
+      fanout: target.joinFanout,
       rightCells: right?.cells,
       rightSourceName: right?.text,
       action,
@@ -476,7 +477,9 @@ export default function Board() {
       `${result.log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
     )
     let nextItems = items.map((item) =>
-      item.id === target.id ? { ...item, cells: result.cells } : item,
+      item.id === target.id
+        ? { ...item, cells: result.cells, joinFanout: result.fanout ?? item.joinFanout }
+        : item,
     )
 
     if (result.kpi) {
@@ -494,6 +497,7 @@ export default function Board() {
 
     applyItems(nextItems)
     if (result.orphanLog) pushLog(result.orphanLog)
+    if (result.fanoutLog) pushLog(result.fanoutLog)
     setAiProposal(null)
   }, [aiProposal, items, pushLog, applyItems, beginUndoable])
 
@@ -518,6 +522,7 @@ export default function Board() {
       const result = engineDispatch({
         op: 'ai_action',
         cells: target.cells,
+        fanout: target.joinFanout,
         rightCells: right?.cells,
         rightSourceName: right?.text,
         action,
@@ -526,7 +531,9 @@ export default function Board() {
         throw new Error(result.log)
       }
       let nextItems = itemsRef.current.map((item) =>
-        item.id === sourceId ? { ...item, cells: result.cells } : item,
+        item.id === sourceId
+          ? { ...item, cells: result.cells, joinFanout: result.fanout ?? item.joinFanout }
+          : item,
       )
       if (result.kpi) {
         const kpiItem = makeKpi(target.x + 220, target.y + 40, false)
@@ -542,6 +549,7 @@ export default function Board() {
       }
       applyItems(nextItems)
       if (result.orphanLog) pushLog(result.orphanLog)
+      if (result.fanoutLog) pushLog(result.fanoutLog)
       pushLog(
         `${result.log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
       )
@@ -1047,12 +1055,16 @@ export default function Board() {
     }
     const golden = inboundGolden(item.id, itemsRef.current, connectorsRef.current)
     if (!golden?.cells || !item.kpiAgg) return
-    const prov = kpiContributingRows(golden.cells, {
-      agg: item.kpiAgg,
-      column: item.kpiColumn,
-      numerator: item.kpiNumerator,
-      denominator: item.kpiDenominator,
-    })
+    const prov = kpiContributingRows(
+      golden.cells,
+      {
+        agg: item.kpiAgg,
+        column: item.kpiColumn,
+        numerator: item.kpiNumerator,
+        denominator: item.kpiDenominator,
+      },
+      golden.joinFanout,
+    )
     setKpiProvenance(item.id, prov.rowIndices)
   }
 
@@ -1715,10 +1727,15 @@ export default function Board() {
                                 {kpiFormulaLabel(item)}
                               </span>
                             </div>
-                            <div className="board-kpi-caption" data-testid="kpi-provenance">
-                              {provenanceKpiId === item.id
-                                ? `Cliquer sur le chiffre surligne les ${provenanceRows.length} lignes sources · Traçabilité 1 clic · 0 cellule ignorée`
-                                : 'Cliquer sur le chiffre surligne les lignes sources · Traçabilité 1 clic · 0 cellule ignorée'}
+                            <div
+                              className={`board-kpi-caption${item.kpiSkippedWarning ? ' has-warning' : ''}`}
+                              data-testid="kpi-provenance"
+                            >
+                              {item.kpiSkippedWarning
+                                ? `${provenanceKpiId === item.id ? `${provenanceRows.length} lignes sources surlignées · ` : ''}${item.kpiSkippedWarning}`
+                                : provenanceKpiId === item.id
+                                  ? `Cliquer sur le chiffre surligne les ${provenanceRows.length} lignes sources · Traçabilité 1 clic · 0 cellule ignorée`
+                                  : 'Cliquer sur le chiffre surligne les lignes sources · Traçabilité 1 clic · 0 cellule ignorée'}
                             </div>
                             <div
                               className="board-kpi-picker"

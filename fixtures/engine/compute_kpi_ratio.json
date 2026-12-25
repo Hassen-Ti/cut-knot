@@ -17,7 +17,7 @@
   "expect": {
     "ok": true,
     "op": "compute_kpi",
-    "measure": "15,00",
+    "measure": "10,00",
     "skippedByColumn": { "Km": 1 },
     "logIncludes": "Km"
   }

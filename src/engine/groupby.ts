@@ -1,5 +1,6 @@
 /** group_by — sum / avg / count by category column (Forge + Board charts). */
 
+import { onceCounter, type JoinFanout } from '../csv/fanout.ts'
 import { parseNumber } from '../csv/numbers.ts'
 import { formatMeasure } from '../csv/kpi.ts'
 import type { EngineTable } from './types.ts'
@@ -39,7 +40,11 @@ function measureLabel(agg: GroupByAgg, column: string): string {
   }
 }
 
-export function executeGroupBy(cells: EngineTable, spec: GroupBySpec): GroupByResult {
+export function executeGroupBy(
+  cells: EngineTable,
+  spec: GroupBySpec,
+  fanout?: JoinFanout[],
+): GroupByResult {
   const before = Math.max(0, cells.length - 1)
   const headers = cells[0] ?? []
   const cIdx = headers.indexOf(spec.categoryColumn)
@@ -72,7 +77,10 @@ export function executeGroupBy(cells: EngineTable, spec: GroupBySpec): GroupByRe
   const order: string[] = []
   const sums = new Map<string, number>()
   const counts = new Map<string, number>()
+  // Sums count a joined row once overall (totals reconcile); averages, once per group.
+  const once = onceCounter(headers, spec.valueColumn, fanout)
   let skipped = 0
+  let repeated = 0
   const skippedByColumn: Record<string, number> = {}
 
   for (const row of cells.slice(1)) {
@@ -92,6 +100,10 @@ export function executeGroupBy(cells: EngineTable, spec: GroupBySpec): GroupByRe
         skipped += 1
         skippedByColumn[spec.valueColumn] = (skippedByColumn[spec.valueColumn] ?? 0) + 1
       }
+      continue
+    }
+    if (!once(row, spec.agg === 'avg' ? key : '')) {
+      repeated += 1
       continue
     }
     sums.set(key, (sums.get(key) ?? 0) + n)
@@ -128,7 +140,8 @@ export function executeGroupBy(cells: EngineTable, spec: GroupBySpec): GroupByRe
   const total = values.reduce((a, b) => a + b, 0)
   const after = out.length - 1
   const skipNote =
-    skipped > 0 ? `, ${skipped} valeurs non numériques ignorées` : ''
+    (skipped > 0 ? `, ${skipped} valeurs non numériques ignorées` : '') +
+    (repeated > 0 ? `, ${repeated} valeurs recopiées par la jointure non recomptées` : '')
   return {
     cells: out,
     beforeRows: before,

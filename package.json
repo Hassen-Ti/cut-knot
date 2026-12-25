@@ -13,7 +13,7 @@
     "dist:win": "tsc -b && ELECTRON=1 vite build && npm run build:electron && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win zip --x64 --publish never",
     "test": "npm run test:unit && npm run test:e2e",
     "test:all": "npm run test:unit && npm run test:quality && npm run test:stress && npm run test:e2e",
-    "test:unit": "node --experimental-strip-types --test scripts/csv-unit.test.ts scripts/ai-engine.test.ts scripts/engine-conformance.test.ts scripts/quality-metrics.test.ts scripts/engine-math-rigor.test.ts",
+    "test:unit": "node --experimental-strip-types --test scripts/csv-unit.test.ts scripts/ai-engine.test.ts scripts/engine-conformance.test.ts scripts/quality-metrics.test.ts scripts/engine-math-rigor.test.ts scripts/join-fanout.test.ts",
     "test:csv": "npm run test:unit",
     "test:quality": "node --experimental-strip-types --test scripts/quality-metrics.test.ts",
     "test:math": "node --experimental-strip-types --test scripts/engine-math-rigor.test.ts",

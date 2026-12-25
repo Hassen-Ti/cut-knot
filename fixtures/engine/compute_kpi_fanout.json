@@ -1,0 +1,20 @@
+{
+  "name": "compute_kpi_fanout",
+  "request": {
+    "op": "compute_kpi",
+    "cells": [
+      ["ID", "Km", "Montant"],
+      ["A", "10", "100"],
+      ["A", "30", "100"],
+      ["B", "10", "50"]
+    ],
+    "spec": { "agg": "sum", "column": "Montant" },
+    "fanout": [{ "key": "ID", "columns": ["Montant"] }]
+  },
+  "expect": {
+    "ok": true,
+    "op": "compute_kpi",
+    "measure": "150",
+    "logIncludes": "recopiée par la jointure"
+  }
+}

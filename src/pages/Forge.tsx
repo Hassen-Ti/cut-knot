@@ -227,7 +227,12 @@ export default function Forge() {
         setStatusMsg('Aucune table — importez un CSV sur le Board ou via Ajouter')
         return null
       }
-      const result = engineDispatch({ op: 'forge', cells: table.cells, forge })
+      const result = engineDispatch({
+        op: 'forge',
+        cells: table.cells,
+        forge,
+        fanout: table.joinFanout,
+      })
       if (!result.ok || result.op !== 'forge') {
         setStatusMsg(result.log)
         pushLog(result.log)

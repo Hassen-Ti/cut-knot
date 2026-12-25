@@ -1,6 +1,7 @@
 /** JSON-serializable Engine contract. Phase 2 swaps the TS body for Rust/Tauri. */
 
 import type { AiAction, CreateKpiAction } from '../ai/actions.ts'
+import type { JoinFanout } from '../csv/fanout.ts'
 import type { JoinKey } from '../csv/join.ts'
 import type { KpiAgg, KpiSpec } from '../csv/kpi.ts'
 import type { ChartSeriesResult, ChartSpec } from './charts.ts'
@@ -103,6 +104,8 @@ export type EngineComputeChartRequest = {
   op: 'compute_chart'
   cells: EngineTable
   spec: ChartSpec
+  /** Columns of the table copied by a join — each joined row is counted once. */
+  fanout?: JoinFanout[]
 }
 
 export type EngineGroupByRequest = {
@@ -111,6 +114,8 @@ export type EngineGroupByRequest = {
   categoryColumn: string
   valueColumn: string
   agg: GroupByAgg
+  /** Columns of the table copied by a join — each joined row is counted once. */
+  fanout?: JoinFanout[]
 }
 
 export type EngineLeftJoinRequest = {
@@ -118,12 +123,16 @@ export type EngineLeftJoinRequest = {
   left: EngineTable
   right: EngineTable
   rightSourceName?: string
+  /** Fan-out already present in `left`. */
+  leftFanout?: JoinFanout[]
 }
 
 export type EngineComputeKpiRequest = {
   op: 'compute_kpi'
   cells: EngineTable
   spec: KpiSpec
+  /** Columns of the table copied by a join — each joined row is counted once. */
+  fanout?: JoinFanout[]
 }
 
 export type EngineAiActionRequest = {
@@ -132,12 +141,16 @@ export type EngineAiActionRequest = {
   action: AiAction
   rightCells?: EngineTable
   rightSourceName?: string
+  /** Columns of the table copied by a join — each joined row is counted once. */
+  fanout?: JoinFanout[]
 }
 
 export type EngineForgeRequest = {
   op: 'forge'
   cells: EngineTable
   forge: ForgeRequest
+  /** Columns of the table copied by a join — each joined row is counted once. */
+  fanout?: JoinFanout[]
 }
 
 export type EngineRequest =
@@ -229,6 +242,10 @@ export type EngineLeftJoinResponse = {
   log: string
   aggregateLog?: string
   orphanLog?: string
+  repeatedLeftRows: number
+  /** Pass back as `fanout` when aggregating `cells`. */
+  fanout?: JoinFanout[]
+  fanoutLog?: string
 }
 
 export type EngineComputeKpiResponse = {
@@ -253,6 +270,9 @@ export type EngineAiActionResponse = {
   log: string
   kpi?: CreateKpiAction & { measure: string; skippedWarning?: string }
   orphanLog?: string
+  /** Pass back as `fanout` when aggregating `cells`. */
+  fanout?: JoinFanout[]
+  fanoutLog?: string
 }
 
 export type EngineForgeResponse = {

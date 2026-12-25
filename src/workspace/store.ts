@@ -148,6 +148,9 @@ function logNewJoinNotes(prev: BoardItem[], next: BoardItem[]) {
       if (item.orphanWarning && before?.orphanWarning !== item.orphanWarning) {
         pushWorkspaceLog(item.orphanWarning)
       }
+      if (item.fanoutWarning && before?.fanoutWarning !== item.fanoutWarning) {
+        pushWorkspaceLog(item.fanoutWarning)
+      }
     }
     if (item.type === 'kpi') {
       const before = prev.find((row) => row.id === item.id)

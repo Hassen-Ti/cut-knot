@@ -1,4 +1,5 @@
 import type { ChartKind, ChartSeriesResult } from '../engine/charts.ts'
+import type { JoinFanout } from '../csv/fanout.ts'
 import type { KpiAgg } from '../csv/kpi.ts'
 
 export type ItemType = 'arrow' | 'source' | 'golden' | 'kpi' | 'chart'
@@ -26,6 +27,10 @@ export type BoardItem = {
   joinNote?: string
   /** Visible warning when right rows had no left match. */
   orphanWarning?: string
+  /** Visible warning when a repeated left key made the join copy right rows. */
+  fanoutWarning?: string
+  /** Columns of `cells` copied by a join — aggregations count each joined row once. */
+  joinFanout?: JoinFanout[]
   kpiAgg?: KpiAgg
   kpiColumn?: string
   kpiNumerator?: string

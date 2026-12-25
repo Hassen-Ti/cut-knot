@@ -138,7 +138,8 @@ describe('numbers and KPI', () => {
       ['300', '30'],
     ]
     const result = computeKpi(cells, { agg: 'ratio', numerator: 'Montant', denominator: 'Km' })
-    assert.equal(result.value, 15)
+    // 200 has no usable Km: (100 + 300) / (10 + 30)
+    assert.equal(result.value, 10)
     assert.equal(result.skippedCells, 1)
     assert.deepEqual(result.skippedByColumn, { Km: 1 })
   })
@@ -151,7 +152,7 @@ describe('numbers and KPI', () => {
       ['300', 'ERROR'],
     ]
     const result = computeKpi(cells, { agg: 'ratio', numerator: 'Montant', denominator: 'Km' })
-    assert.equal(result.value, 40)
+    assert.equal(result.value, 10)
     assert.equal(result.skippedCells, 2)
     assert.deepEqual(result.skippedByColumn, { Montant: 1, Km: 1 })
   })

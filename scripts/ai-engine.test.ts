@@ -237,7 +237,7 @@ describe('AI engine — sum / if / create_kpi', () => {
       numerator: 'Montant',
       denominator: 'Km',
     })
-    assert.equal(formatMeasure(beforeKpi.value, 'ratio'), '15,00')
+    assert.equal(formatMeasure(beforeKpi.value, 'ratio'), '10,00')
 
     const result = executeOnCells(cells, {
       type: 'create_kpi',
@@ -246,7 +246,7 @@ describe('AI engine — sum / if / create_kpi', () => {
       numerator: 'Montant',
       denominator: 'Km',
     })
-    assert.equal(result.kpi?.measure, '15,00')
+    assert.equal(result.kpi?.measure, '10,00')
     assert.equal(result.kpi?.title, 'Coût / km')
     assert.match(result.log ?? '', /Km/)
   })
