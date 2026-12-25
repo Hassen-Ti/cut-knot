@@ -1768,9 +1768,9 @@ export default function Board() {
                   {comments.map((c) => {
                     const target = items.find((i) => i.id === c.targetId)
                     if (!target) return null
-                    // Sit just outside the top-right corner of the KPI — never into Chart.
-                    const left = Math.min(target.x + target.w + 8, canvasW - 220)
-                    const top = Math.max(8, target.y + 8)
+                    // Fully above the KPI top-right corner (never into Chart below).
+                    const left = Math.min(target.x + target.w - 200, canvasW - 220)
+                    const top = Math.max(4, target.y - 52)
                     return (
                       <div
                         key={c.id}
