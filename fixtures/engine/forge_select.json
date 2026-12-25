@@ -1,0 +1,20 @@
+{
+  "name": "forge_select",
+  "request": {
+    "op": "forge",
+    "cells": [
+      ["Zone", "Km"],
+      ["Nord", "142"],
+      ["Sud", "98"]
+    ],
+    "forge": { "tool": "Select" }
+  },
+  "expect": {
+    "ok": true,
+    "op": "forge",
+    "tool": "Select",
+    "beforeRows": 2,
+    "afterRows": 2,
+    "affectedRows": 0
+  }
+}

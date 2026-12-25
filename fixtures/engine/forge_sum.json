@@ -1,0 +1,26 @@
+{
+  "name": "forge_sum",
+  "request": {
+    "op": "forge",
+    "cells": [
+      ["Montant"],
+      ["10"],
+      ["20"],
+      ["N/A"]
+    ],
+    "forge": {
+      "tool": "SUM",
+      "column": "Montant"
+    }
+  },
+  "expect": {
+    "ok": true,
+    "op": "forge",
+    "tool": "SUM",
+    "beforeRows": 3,
+    "afterRows": 3,
+    "measure": "30",
+    "kpiTitle": "Somme Montant",
+    "logIncludes": "SUM Montant = 30"
+  }
+}

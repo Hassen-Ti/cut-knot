@@ -1,37 +1,57 @@
-import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Footer, Shell3, WhatIveDone } from '../components/Shell'
-
-const kpis = [
-  { id: 'avg', name: 'Coût moyen au km', val: '2.41 €' },
-  { id: 'gap', name: 'Écart zone critique', val: '+0.38 €' },
-  { id: 'pct', name: '% tournées hors seuil', val: '12%' },
-  { id: 'vol', name: 'Volume km parcouru', val: '1 240' },
-]
+import { KPI_AGG_LABELS } from '../csv/index.ts'
+import { useWorkspace } from '../workspace/useWorkspace.ts'
 
 export default function Kpi() {
-  const [sel, setSel] = useState('gap')
-  const selected = kpis.find((k) => k.id === sel)!
+  const { items, log } = useWorkspace()
+  const kpis = items.filter((it) => it.type === 'kpi')
+  const widItems = log.slice(0, 8).map((entry) => ({ t: entry.t, a: entry.a }))
+
   return (
     <Shell3
       center={
         <section className="panel">
-          <div className="panel-title">KPI <span>· Coût du dernier kilomètre — focus zones</span></div>
-          <div className="kpi-grid">
-            {kpis.map((k) => (
-              <div key={k.id} className={`kpi-card${k.id === sel ? ' selected' : ''}`} onClick={() => setSel(k.id)}>
-                <div className="name">{k.name}</div>
-                <div className="val">{k.val}</div>
-              </div>
-            ))}
+          <div className="panel-title">KPI</div>
+          <div className="grid-wrap">
+            {kpis.length === 0 ? (
+              <div className="status-strip">Aucun KPI — créez-en sur le Board ou via SUM dans Forge</div>
+            ) : (
+              <table className="sheet">
+                <thead>
+                  <tr>
+                    <th className="corner" />
+                    <th>Titre</th>
+                    <th>Agg</th>
+                    <th>Mesure</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {kpis.map((kpi, i) => (
+                    <tr key={kpi.id}>
+                      <td className="rownum">{i + 1}</td>
+                      <td>{kpi.text}</td>
+                      <td>{kpi.kpiAgg ? KPI_AGG_LABELS[kpi.kpiAgg] : '—'}</td>
+                      <td className="selected">{kpi.measure ?? '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
         </section>
       }
-      wid={<WhatIveDone scope={selected.name} day="Lun 13" items={[
-        { t: '14:18', a: `KPI crafting "${selected.name}"` },
-        { t: '14:18', a: 'Calculation from Golden source columns' },
-      ]} />}
-      footer={<Footer placeholder="Propose une analyse…" action={<Link className="btn" to="/board">Retour Board</Link>} />}
+      wid={<WhatIveDone scope="KPI" day="Board" items={widItems} />}
+      footer={
+        <Footer
+          placeholder="Propose un KPI…"
+          action={
+            <Link className="btn primary" to="/board">
+              Vers Board
+            </Link>
+          }
+        />
+      }
     />
   )
 }

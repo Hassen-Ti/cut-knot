@@ -1,0 +1,240 @@
+/** JSON-serializable Engine contract. Phase 2 swaps the TS body for Rust/Tauri. */
+
+import type { AiAction, CreateKpiAction } from '../ai/actions.ts'
+import type { JoinKey } from '../csv/join.ts'
+import type { KpiAgg, KpiSpec } from '../csv/kpi.ts'
+
+export type EngineTable = string[][]
+
+export type EngineKpiResult = {
+  value: number | null
+  measure: string
+  skippedCells: number
+  skippedByColumn?: Record<string, number>
+  skippedWarning?: string
+}
+
+export type EngineJoinResult = {
+  cells: EngineTable
+  key: JoinKey | null
+  aggregatedRightRows: number
+  orphanRightRows: number
+  aggregateLog?: string
+  orphanLog?: string
+}
+
+export type ForgeFilterPredicate = {
+  column: string
+  contains: string
+}
+
+export type ForgeSelectRequest = {
+  tool: 'Select'
+}
+
+export type ForgeFilterRequest = {
+  tool: 'Filter'
+  predicates: ForgeFilterPredicate[]
+}
+
+export type ForgeSortRequest = {
+  tool: 'Sort'
+  column: string
+  direction: 'asc' | 'desc'
+}
+
+export type ForgeSumRequest = {
+  tool: 'SUM'
+  column: string
+  groupBy?: string
+}
+
+export type ForgeIfRequest = {
+  tool: 'IF'
+  condition: {
+    column: string
+    operator: '>' | '<' | '=' | '!=' | '>=' | '<='
+    value: string | number
+  }
+  thenValue: string | number
+  elseValue: string | number
+  targetColumn: string
+}
+
+export type ForgeRequest =
+  | ForgeSelectRequest
+  | ForgeFilterRequest
+  | ForgeSortRequest
+  | ForgeSumRequest
+  | ForgeIfRequest
+
+export type ForgeToolName = ForgeRequest['tool']
+
+export const FORGE_ENGINE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'IF'] as const
+
+export type EngineLoadCsvRequest = {
+  op: 'load_csv'
+  text: string
+}
+
+export type EngineLoadCsvBytesRequest = {
+  op: 'load_csv_bytes'
+  /** Raw file bytes as base64 — encoding detection stays in the engine. */
+  bytesBase64: string
+}
+
+export type EngineLeftJoinRequest = {
+  op: 'left_join'
+  left: EngineTable
+  right: EngineTable
+  rightSourceName?: string
+}
+
+export type EngineComputeKpiRequest = {
+  op: 'compute_kpi'
+  cells: EngineTable
+  spec: KpiSpec
+}
+
+export type EngineAiActionRequest = {
+  op: 'ai_action'
+  cells: EngineTable
+  action: AiAction
+  rightCells?: EngineTable
+  rightSourceName?: string
+}
+
+export type EngineForgeRequest = {
+  op: 'forge'
+  cells: EngineTable
+  forge: ForgeRequest
+}
+
+export type EngineRequest =
+  | EngineLoadCsvRequest
+  | EngineLoadCsvBytesRequest
+  | EngineLeftJoinRequest
+  | EngineComputeKpiRequest
+  | EngineAiActionRequest
+  | EngineForgeRequest
+
+export type EngineMutationMeta = {
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+  /** Present when an op yields a KPI measure (SUM / create_kpi). */
+  kpi?: CreateKpiAction & { measure: string; skippedWarning?: string }
+  orphanLog?: string
+  aggregateLog?: string
+}
+
+export type EngineLoadCsvResponse = {
+  op: 'load_csv'
+  ok: true
+  cells: EngineTable
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+}
+
+export type EngineLoadCsvBytesResponse = {
+  op: 'load_csv_bytes'
+  ok: true
+  cells: EngineTable
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+}
+
+export type EngineLeftJoinResponse = {
+  op: 'left_join'
+  ok: true
+  cells: EngineTable
+  key: JoinKey | null
+  aggregatedRightRows: number
+  orphanRightRows: number
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+  aggregateLog?: string
+  orphanLog?: string
+}
+
+export type EngineComputeKpiResponse = {
+  op: 'compute_kpi'
+  ok: true
+  cells: EngineTable
+  kpi: EngineKpiResult
+  agg: KpiAgg
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+}
+
+export type EngineAiActionResponse = {
+  op: 'ai_action'
+  ok: true
+  cells: EngineTable
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+  kpi?: CreateKpiAction & { measure: string; skippedWarning?: string }
+  orphanLog?: string
+}
+
+export type EngineForgeResponse = {
+  op: 'forge'
+  ok: true
+  cells: EngineTable
+  tool: ForgeToolName
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+  kpi?: CreateKpiAction & { measure: string; skippedWarning?: string }
+  /** Non-mutating SUM measure when no groupBy summary table was built. */
+  measure?: string
+}
+
+export type EngineErrorResponse = {
+  ok: false
+  op: EngineRequest['op']
+  error: string
+  cells?: EngineTable
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+}
+
+export type EngineResponse =
+  | EngineLoadCsvResponse
+  | EngineLoadCsvBytesResponse
+  | EngineLeftJoinResponse
+  | EngineComputeKpiResponse
+  | EngineAiActionResponse
+  | EngineForgeResponse
+  | EngineErrorResponse
+
+/** Round-trip helper — proves the contract is JSON-serializable. */
+export function encodeEngineRequest(request: EngineRequest): string {
+  return JSON.stringify(request)
+}
+
+export function decodeEngineRequest(json: string): EngineRequest {
+  return JSON.parse(json) as EngineRequest
+}
+
+export function encodeEngineResponse(response: EngineResponse): string {
+  return JSON.stringify(response)
+}
+
+export function decodeEngineResponse(json: string): EngineResponse {
+  return JSON.parse(json) as EngineResponse
+}

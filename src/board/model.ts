@@ -32,6 +32,16 @@ export type BoardItem = {
   kpiReady?: boolean
   /** Warning when cells were skipped during aggregation. */
   kpiSkippedWarning?: string
+  /**
+   * When true, Golden cells were materialized by Forge and must not be
+   * silently overwritten by a Source rejoin until Sources change again.
+   */
+  forgeLocked?: boolean
+  /**
+   * Snapshot of inbound Source ids/cells/errors at the moment Forge locked
+   * this Golden. A mismatch means Sources changed and the lock must drop.
+   */
+  forgeLockKey?: string
 }
 
 export type Connector = {

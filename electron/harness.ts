@@ -352,6 +352,136 @@ async function runBoardImport(win: BrowserWindow) {
   }
 }
 
+async function runForgeHarness(win: BrowserWindow) {
+  const tournees = process.env.CUT_KNOT_FIXTURE_TOURNEES
+  if (!tournees) return
+
+  await win.webContents.executeJavaScript(`window.location.hash = '#/board'`)
+  await waitForSelector(win, '.board-canvas')
+  await waitForBoardApi(win)
+
+  const seeded = (await win.webContents.executeJavaScript(`
+    (async () => {
+      const api = window.__cutknotBoard
+      if (!api) throw new Error('board hook missing')
+      const s1 = api.createSource(16, 16)
+      const g1 = api.createGolden(16, 130)
+      const k1 = api.createKpi(16, 320)
+      await api.loadFromPath(s1, ${JSON.stringify(tournees)})
+      api.setView(s1, 'chip')
+      api.connect(s1, g1)
+      api.connect(g1, k1)
+      api.setKpiPicker(k1, { agg: 'sum', column: 'Km', title: 'Somme Km' })
+      api.setView(g1, 'apercu')
+      const before = api.getState()
+      return {
+        s1,
+        g1,
+        k1,
+        beforeRows: Math.max(0, (before.items.find((i) => i.id === s1)?.cells?.length ?? 1) - 1),
+        beforeKpi: before.items.find((i) => i.id === k1)?.measure ?? '',
+      }
+    })()
+  `)) as { s1: string; g1: string; k1: string; beforeRows: number; beforeKpi: string }
+
+  await win.webContents.executeJavaScript(`window.location.hash = '#/forge'`)
+  await waitForSelector(win, '.sheet')
+  const forgeReady = Date.now()
+  while (Date.now() - forgeReady < 10000) {
+    const ready = await win.webContents.executeJavaScript('Boolean(window.__cutknotForge)')
+    if (ready) break
+    await sleep(100)
+  }
+  await sleep(200)
+
+  const forgeResult = (await win.webContents.executeJavaScript(`
+    (() => {
+      const forge = window.__cutknotForge
+      if (!forge) throw new Error('forge hook missing')
+      const tables = forge.listTables()
+      const source = tables.find((t) => t.id === ${JSON.stringify(seeded.s1)}) ?? tables[0]
+      if (!source) throw new Error('no forge table')
+      forge.setActive(source.id)
+      const ran = forge.run(source.id, {
+        tool: 'Filter',
+        predicates: [{ column: 'Zone', contains: 'Nord' }],
+      })
+      const logs = [...document.querySelectorAll('.wid-list .a')].map((el) => el.textContent ?? '')
+      return { ran, logs, tables: forge.listTables() }
+    })()
+  `)) as {
+    ran: { beforeRows: number; afterRows: number; log: string }
+    logs: string[]
+    tables: Array<{ id: string; rowCount: number }>
+  }
+
+  await sleep(350)
+  await shot(win, 'step-forge-filter-real.png')
+
+  await win.webContents.executeJavaScript(`window.location.hash = '#/board'`)
+  await waitForSelector(win, '.board-canvas')
+  await waitForBoardApi(win)
+  await sleep(350)
+
+  const after = (await win.webContents.executeJavaScript(`
+    (() => {
+      const api = window.__cutknotBoard
+      if (!api) throw new Error('board hook missing after forge')
+      const { items } = api.getState()
+      const s = items.find((i) => i.id === ${JSON.stringify(seeded.s1)})
+      const g = items.find((i) => i.id === ${JSON.stringify(seeded.g1)})
+      const k = items.find((i) => i.id === ${JSON.stringify(seeded.k1)})
+      const logs = [...document.querySelectorAll('.wid-list .a')].map((el) => el.textContent ?? '')
+      return {
+        sourceRows: Math.max(0, (s?.cells?.length ?? 1) - 1),
+        goldenRows: Math.max(0, (g?.cells?.length ?? 1) - 1),
+        kpi: k?.measure ?? '',
+        logged: logs.some((line) => line.includes('Filtered') && line.includes('→')),
+      }
+    })()
+  `)) as { sourceRows: number; goldenRows: number; kpi: string; logged: boolean }
+
+  if (seeded.beforeRows !== 5) {
+    throw new Error(`Forge harness expected 5 rows before, got ${seeded.beforeRows}`)
+  }
+  if (forgeResult.ran.beforeRows !== 5 || forgeResult.ran.afterRows !== 2) {
+    throw new Error(`Forge Engine Filter expected 5→2, got ${JSON.stringify(forgeResult.ran)}`)
+  }
+  if (after.sourceRows !== 2 || after.goldenRows !== 2) {
+    throw new Error(
+      `Forge Filter should leave 2 Nord rows on Source/Golden, got source=${after.sourceRows} golden=${after.goldenRows}`,
+    )
+  }
+  if (after.kpi === seeded.beforeKpi) {
+    throw new Error(`Forge Filter should change KPI from ${seeded.beforeKpi}, still ${after.kpi}`)
+  }
+  if (!after.logged && !forgeResult.logs.some((l) => l.includes('Filtered'))) {
+    throw new Error(`Forge Filter missing What I've done log: ${JSON.stringify(forgeResult.logs)}`)
+  }
+
+  const smokeOut = process.env.CUT_KNOT_SMOKE_OUT
+  if (smokeOut) {
+    let previous: Record<string, unknown> = {}
+    try {
+      previous = JSON.parse(await fs.promises.readFile(smokeOut, 'utf8')) as Record<string, unknown>
+    } catch {
+      previous = {}
+    }
+    await fs.promises.writeFile(
+      smokeOut,
+      `${JSON.stringify(
+        {
+          ...previous,
+          forge: { before: seeded, forgeResult, after, ok: true },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+  }
+}
+
 async function runAiAcceptHarness(win: BrowserWindow) {
   const tournees = process.env.CUT_KNOT_FIXTURE_TOURNEES
   if (!tournees) return
@@ -462,6 +592,7 @@ export async function runDesktopHarness(win: BrowserWindow) {
       await runSmoke(win)
       await runBoardImport(win)
       await runAiAcceptHarness(win)
+      await runForgeHarness(win)
     }
     if (process.env.CUT_KNOT_SCREENSHOT || process.env.CUT_KNOT_SCREENSHOT_FORGE) {
       await takeScreenshots(win)

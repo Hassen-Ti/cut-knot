@@ -1,0 +1,27 @@
+{
+  "name": "workspace_sync_forge_filter",
+  "description": "Forge Filter on Source must shrink Golden and update KPI via Engine cells",
+  "setup": {
+    "source": [
+      ["ID", "Zone", "Km"],
+      ["TRN001", "Nord", "142"],
+      ["TRN002", "Sud", "98"],
+      ["TRN003", "Est", "210"],
+      ["TRN004", "Ouest", "156"],
+      ["TRN005", "Nord", "87"]
+    ],
+    "forge": {
+      "tool": "Filter",
+      "predicates": [{ "column": "Zone", "contains": "Nord" }]
+    },
+    "kpi": { "agg": "sum", "column": "Km" }
+  },
+  "expect": {
+    "sourceBefore": 5,
+    "sourceAfter": 2,
+    "goldenAfter": 2,
+    "kpiBefore": "693",
+    "kpiAfter": "229",
+    "logIncludes": "5 → 2"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "load_csv",
+  "request": {
+    "op": "load_csv",
+    "text": "ID_tournée;Km\nTRN001;142\nTRN002;98\n"
+  },
+  "expect": {
+    "ok": true,
+    "op": "load_csv",
+    "afterRows": 2,
+    "headers": ["ID_tournée", "Km"],
+    "logIncludes": "2 lignes"
+  }
+}

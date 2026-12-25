@@ -1,0 +1,38 @@
+/** Unified Engine boundary for Board, Forge, and AI — JSON in, JSON out. */
+
+export { engineDispatch, encodeCsvBytes } from './dispatch.ts'
+export { executeForge } from './forge.ts'
+export {
+  FORGE_ENGINE_TOOLS,
+  decodeEngineRequest,
+  decodeEngineResponse,
+  encodeEngineRequest,
+  encodeEngineResponse,
+  type EngineAiActionRequest,
+  type EngineAiActionResponse,
+  type EngineComputeKpiRequest,
+  type EngineComputeKpiResponse,
+  type EngineErrorResponse,
+  type EngineForgeRequest,
+  type EngineForgeResponse,
+  type EngineJoinResult,
+  type EngineKpiResult,
+  type EngineLeftJoinRequest,
+  type EngineLeftJoinResponse,
+  type EngineLoadCsvBytesRequest,
+  type EngineLoadCsvBytesResponse,
+  type EngineLoadCsvRequest,
+  type EngineLoadCsvResponse,
+  type EngineMutationMeta,
+  type EngineRequest,
+  type EngineResponse,
+  type EngineTable,
+  type ForgeFilterPredicate,
+  type ForgeFilterRequest,
+  type ForgeIfRequest,
+  type ForgeRequest,
+  type ForgeSelectRequest,
+  type ForgeSortRequest,
+  type ForgeSumRequest,
+  type ForgeToolName,
+} from './types.ts'
