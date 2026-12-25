@@ -1100,6 +1100,9 @@ export default function Board() {
           })
         }
       },
+      loadCells: (id, cells, fileName = 'table.csv') => {
+        applyCsv(id, { name: fileName, cells, filePath: undefined })
+      },
       createSource: (x, y) => {
         const item = makeSource(x, y, false)
         applyItems([...itemsRef.current, item])
@@ -1765,8 +1768,9 @@ export default function Board() {
                   {comments.map((c) => {
                     const target = items.find((i) => i.id === c.targetId)
                     if (!target) return null
-                    const left = Math.min(target.x + 12, canvasW - 220)
-                    const top = target.y + target.h + 10
+                    // Top-right of the target card (KPI), never into the Chart below.
+                    const left = Math.min(target.x + target.w - 8, canvasW - 220)
+                    const top = Math.max(4, target.y - 40)
                     return (
                       <div
                         key={c.id}

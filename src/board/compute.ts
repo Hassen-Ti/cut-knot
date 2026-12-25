@@ -24,6 +24,17 @@ function sourceHasData(source: BoardItem): boolean {
   return Boolean(source.cells && source.cells.length > 0 && !source.error)
 }
 
+/** Cheap fingerprint — never JSON.stringify full 100k+ tables. */
+function cellsFingerprint(cells: string[][] | undefined): string {
+  if (!cells) return '∅'
+  const n = cells.length
+  if (n === 0) return '0'
+  const head = cells[0]?.join('\u0001') ?? ''
+  const mid = cells[Math.floor(n / 2)]?.join('\u0001') ?? ''
+  const tail = cells[n - 1]?.join('\u0001') ?? ''
+  return `${n}¦${head}¦${mid}¦${tail}`
+}
+
 /** Fingerprint of the Sources that feed a Golden — used to drop stale Forge locks. */
 export function goldenForgeLockKey(
   goldenId: string,
@@ -31,9 +42,12 @@ export function goldenForgeLockKey(
   connectors: Connector[],
 ): string {
   const inbound = inboundSourceArrows(goldenId, items, connectors)
-  return JSON.stringify(
-    inbound.map((source) => [source.id, source.cells ?? null, source.error ?? null, Boolean(source.stale)]),
-  )
+  return inbound
+    .map(
+      (source) =>
+        `${source.id}:${cellsFingerprint(source.cells)}:${source.error ?? ''}:${source.stale ? 1 : 0}`,
+    )
+    .join('|')
 }
 
 function kpiSpecOf(item: BoardItem, cells: string[][] | undefined): KpiSpec | null {

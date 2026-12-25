@@ -242,8 +242,13 @@ function histogramBins(
     return { kind: 'histogram', labels: [], values: [], total: 0, skippedCells: skipped }
   }
   const binCount = Math.max(1, Math.min(20, Math.floor(bins) || 5))
-  const min = Math.min(...nums)
-  const max = Math.max(...nums)
+  let min = nums[0]!
+  let max = nums[0]!
+  for (let i = 1; i < nums.length; i += 1) {
+    const n = nums[i]!
+    if (n < min) min = n
+    if (n > max) max = n
+  }
   const width = max === min ? 1 : (max - min) / binCount
   const counts = Array.from({ length: binCount }, () => 0)
   for (const n of nums) {

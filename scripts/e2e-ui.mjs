@@ -106,11 +106,11 @@ try {
   await page.evaluate((fx) => {
     const api = window.__cutknotBoard
     api.reset()
-    const s1 = api.createSource(56, 64)
-    const s2 = api.createSource(56, 300)
-    const g1 = api.createGolden(420, 160)
-    const k1 = api.createKpi(880, 64)
-    const ch1 = api.createChart(880, 300)
+    const s1 = api.createSource(96, 64)
+    const s2 = api.createSource(96, 300)
+    const g1 = api.createGolden(460, 160)
+    const k1 = api.createKpi(920, 72)
+    const ch1 = api.createChart(920, 320)
     api.loadFromText(s1, 'tournees.csv', fx.tournees)
     api.loadFromText(s2, 'couts.csv', fx.couts)
     api.setView(s1, 'apercu')
@@ -175,6 +175,39 @@ try {
     }
   })
 
+  await test('floating tool dock does not overlap any card', async () => {
+    const hit = await page.evaluate(() => {
+      const dock = document.querySelector('[data-testid="board-floating-tools"]')
+      if (!dock) return { error: 'no dock' }
+      const d = dock.getBoundingClientRect()
+      const cards = [...document.querySelectorAll('.board-item')].map((el) => {
+        const r = el.getBoundingClientRect()
+        return { type: el.getAttribute('data-item-type'), x: r.x, y: r.y, width: r.width, height: r.height }
+      })
+      const overlap = (a, b) =>
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+      const dockBox = { x: d.x, y: d.y, width: d.width, height: d.height }
+      return {
+        overlaps: cards.filter((c) => overlap(dockBox, c)).map((c) => c.type),
+      }
+    })
+    assert.deepEqual(hit.overlaps, [], JSON.stringify(hit))
+  })
+
+  await test('pinned comment does not overlap chart card', async () => {
+    const hit = await page.evaluate(() => {
+      const comment = document.querySelector('[data-testid="pinned-comment"]')
+      const chart = document.querySelector('[data-item-type="chart"]')
+      if (!comment || !chart) return { error: 'missing nodes' }
+      const a = comment.getBoundingClientRect()
+      const b = chart.getBoundingClientRect()
+      const overlap =
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+      return { overlap, commentTop: a.top, chartTop: b.top }
+    })
+    assert.equal(hit.overlap, false, JSON.stringify(hit))
+  })
+
   await test('no horizontal document overflow', async () => {
     const overflow = await page.evaluate(() => {
       const doc = document.documentElement
@@ -233,6 +266,27 @@ try {
       await sleep(50)
       assert.equal(await page.getByTestId('ai-journal-proposal').count(), 0)
     }
+  })
+
+  await test('Forge row 1 is not occluded by sticky thead/filter', async () => {
+    const filter = page.getByTestId('forge-tool-Filter')
+    if (await filter.count()) {
+      const pressed = await filter.getAttribute('aria-pressed')
+      if (pressed !== 'true') await filter.click()
+      await sleep(120)
+    }
+    const hit = await page.evaluate(() => {
+      const grid = document.querySelector('[data-testid="forge-grid"], .grid-wrap')
+      if (grid) grid.scrollTop = 0
+      const filterRow = document.querySelector('table.sheet tr.filter-row')
+      const firstBody = document.querySelector('table.sheet tbody tr:not(.virt-spacer)')
+      if (!filterRow || !firstBody) return { error: 'missing filter or body row', hasFilter: !!filterRow, hasBody: !!firstBody }
+      const f = filterRow.getBoundingClientRect()
+      const r = firstBody.getBoundingClientRect()
+      const occluded = r.top < f.bottom - 1
+      return { occluded, filterBottom: f.bottom, rowTop: r.top, gap: r.top - f.bottom }
+    })
+    assert.equal(hit.occluded, false, JSON.stringify(hit))
   })
 
   await test('Retour au canevas returns to board', async () => {

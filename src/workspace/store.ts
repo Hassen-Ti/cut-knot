@@ -87,7 +87,13 @@ function stamp(): string {
 }
 
 function cloneItems(items: BoardItem[]): BoardItem[] {
-  return structuredClone(items)
+  // Avoid structuredClone on 100k+ cell matrices (CPU + peak RAM).
+  return items.map((item) => ({
+    ...item,
+    cells: item.cells?.map((row) => row.slice()),
+    spark: item.spark ? item.spark.slice() : item.spark,
+    chartSeries: item.chartSeries ? structuredClone(item.chartSeries) : item.chartSeries,
+  }))
 }
 
 function pushHistory(logId: string) {

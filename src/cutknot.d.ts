@@ -11,6 +11,8 @@ export type CutKnotBoardTestApi = {
   getLog: () => Array<{ id: string; t: string; a: string; state?: string }>
   loadFromPath: (id: string, filePath: string) => Promise<void>
   loadFromText: (id: string, fileName: string, text: string) => void
+  /** Direct cells injection for large harness datasets (skips CSV parse). */
+  loadCells: (id: string, cells: string[][], fileName?: string) => void
   createSource: (x: number, y: number) => string
   createGolden: (x: number, y: number) => string
   createKpi: (x: number, y: number) => string

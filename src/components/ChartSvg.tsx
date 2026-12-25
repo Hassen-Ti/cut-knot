@@ -11,6 +11,15 @@ function finite(values: number[]): number[] {
   return values.map((v) => (Number.isFinite(v) ? v : 0))
 }
 
+function maxAbs(values: number[], fallback = 1): number {
+  let m = fallback
+  for (const v of values) {
+    const a = Math.abs(v)
+    if (a > m) m = a
+  }
+  return m
+}
+
 function fmt(n: number): string {
   if (Number.isInteger(n)) return String(n)
   return n.toLocaleString('fr-FR', { maximumFractionDigits: 2 })
@@ -39,7 +48,7 @@ export function ChartSvg({
   const pad = { t: 18, r: 8, b: 28, l: 10 }
   const iw = width - pad.l - pad.r
   const ih = height - pad.t - pad.b
-  const max = Math.max(...values.map(Math.abs), 1)
+  const max = maxAbs(values, 1)
 
   switch (series.kind) {
     case 'bar_horizontal': {
@@ -144,12 +153,16 @@ export function ChartSvg({
     }
     case 'scatter': {
       const pts = series.points ?? []
-      const xs = pts.map((p) => p.x)
-      const ys = pts.map((p) => p.y)
-      const minX = Math.min(...xs, 0)
-      const maxX = Math.max(...xs, 1)
-      const minY = Math.min(...ys, 0)
-      const maxY = Math.max(...ys, 1)
+      let minX = 0
+      let maxX = 1
+      let minY = 0
+      let maxY = 1
+      for (const p of pts) {
+        if (p.x < minX) minX = p.x
+        if (p.x > maxX) maxX = p.x
+        if (p.y < minY) minY = p.y
+        if (p.y > maxY) maxY = p.y
+      }
       const rx = maxX - minX || 1
       const ry = maxY - minY || 1
       return (
@@ -203,7 +216,10 @@ export function ChartSvg({
       const cols = [...new Set(heat.map((h) => h.col))]
       const cellW = iw / Math.max(1, cols.length)
       const cellH = ih / Math.max(1, rows.length)
-      const heatMax = Math.max(...heat.map((h) => Math.abs(h.value)), 1)
+      const heatMax = maxAbs(
+        heat.map((h) => h.value),
+        1,
+      )
       return (
         <svg className="board-chart-svg" viewBox={`0 0 ${width} ${height}`} width="100%" height={height} aria-hidden>
           {heat.map((h, i) => {

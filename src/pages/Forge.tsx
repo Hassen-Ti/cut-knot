@@ -167,18 +167,58 @@ export default function Forge() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeIdResolved])
 
-  const displayRows = useMemo(() => {
-    const indexed = rows.map((row, i) => ({ row, i, id: `row-${i}` }))
+  /** Indices into `rows` after column filters — never materialize 350k wrapper objects. */
+  const filteredIndices = useMemo(() => {
     const activeFilters = Object.entries(filters).filter(([, v]) => v.trim())
-    if (!activeFilters.length) return indexed
-    return indexed.filter(({ row }) =>
-      activeFilters.every(([ci, q]) =>
+    if (!activeFilters.length) return null as number[] | null
+    const out: number[] = []
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!
+      const ok = activeFilters.every(([ci, q]) =>
         String(row[Number(ci)] ?? '')
           .toLowerCase()
           .includes(q.trim().toLowerCase()),
-      ),
-    )
+      )
+      if (ok) out.push(i)
+    }
+    return out
   }, [rows, filters])
+
+  const filteredCount = filteredIndices?.length ?? rows.length
+
+  const FORGE_ROW_H = 28
+  const FORGE_OVERSCAN = 14
+  const gridRef = useRef<HTMLDivElement>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportH, setViewportH] = useState(480)
+
+  useEffect(() => {
+    const el = gridRef.current
+    if (!el) return
+    const sync = () => {
+      setViewportH(el.clientHeight || 480)
+      setScrollTop(el.scrollTop)
+    }
+    sync()
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [activeIdResolved, showFilter])
+
+  const virtStart = Math.max(0, Math.floor(scrollTop / FORGE_ROW_H) - FORGE_OVERSCAN)
+  const virtEnd = Math.min(
+    filteredCount,
+    Math.ceil((scrollTop + viewportH) / FORGE_ROW_H) + FORGE_OVERSCAN,
+  )
+  const visibleRows: Array<{ row: string[]; dataIndex: number; id: string }> = []
+  for (let vi = virtStart; vi < virtEnd; vi += 1) {
+    const dataIndex = filteredIndices ? filteredIndices[vi]! : vi
+    const row = rows[dataIndex]
+    if (!row) continue
+    visibleRows.push({ row, dataIndex, id: `row-${dataIndex}` })
+  }
+  const topPad = virtStart * FORGE_ROW_H
+  const bottomPad = Math.max(0, (filteredCount - virtEnd) * FORGE_ROW_H)
 
   const runForgeOn = useCallback(
     (tableId: string, forge: ForgeRequest) => {
@@ -379,26 +419,22 @@ export default function Forge() {
   const onColLetterMouseDown = (e: ReactMouseEvent, ci: number) => {
     if (e.button !== 0) return
     e.preventDefault()
-    if (displayRows.length === 0) return
+    if (filteredCount === 0) return
     const cur = selectedRef.current
     prepareSelectionMouseDown(cur)
-    let top = displayRows[0]!
-    let bot = displayRows[0]!
-    for (const d of displayRows) {
-      if (d.i < top.i) top = d
-      if (d.i > bot.i) bot = d
-    }
-    const multiRows = top.i !== bot.i
+    const first = filteredIndices ? filteredIndices[0]! : 0
+    const last = filteredIndices ? filteredIndices[filteredCount - 1]! : rows.length - 1
+    const multiRows = first !== last
     if (e.shiftKey && (anchorRef.current || cur)) {
       if (!anchorRef.current && cur) anchorRef.current = cur
       const a = anchorRef.current!
-      anchorRef.current = { id: `row-${top.i}`, r: top.i, c: a.c }
-      selectCell(top.i, ci, { asAnchor: false, updateBar: true })
-      setRangeEnd(multiRows || a.c !== ci ? { id: `row-${bot.i}`, r: bot.i, c: ci } : null)
+      anchorRef.current = { id: `row-${first}`, r: first, c: a.c }
+      selectCell(first, ci, { asAnchor: false, updateBar: true })
+      setRangeEnd(multiRows || a.c !== ci ? { id: `row-${last}`, r: last, c: ci } : null)
       return
     }
-    selectCell(top.i, ci, { asAnchor: true, updateBar: true })
-    if (multiRows) setRangeEnd({ id: `row-${bot.i}`, r: bot.i, c: ci })
+    selectCell(first, ci, { asAnchor: true, updateBar: true })
+    if (multiRows) setRangeEnd({ id: `row-${last}`, r: last, c: ci })
   }
 
   const onRowNumMouseDown = (e: ReactMouseEvent, dataIndex: number) => {
@@ -665,8 +701,20 @@ export default function Forge() {
                     />
                   </div>
                   {statusMsg && <div className="status-strip">{statusMsg}</div>}
-                  <div className="grid-wrap">
-                    <table className={`sheet${dragging ? ' is-dragging' : ''}`} data-testid="forge-sheet">
+                  <div
+                    className="grid-wrap"
+                    ref={gridRef}
+                    data-testid="forge-grid"
+                    onScroll={(e) => setScrollTop((e.target as HTMLDivElement).scrollTop)}
+                  >
+                    <div className="forge-rowcount" data-testid="forge-rowcount">
+                      {filteredCount.toLocaleString('fr-FR')} ligne{filteredCount === 1 ? '' : 's'}
+                      {filteredIndices ? ` (filtrées sur ${rows.length.toLocaleString('fr-FR')})` : ''}
+                    </div>
+                    <table
+                      className={`sheet${dragging ? ' is-dragging' : ''}${showFilter ? ' has-filter' : ''}`}
+                      data-testid="forge-sheet"
+                    >
                       <thead>
                         <tr>
                           <th className="corner" />
@@ -718,7 +766,15 @@ export default function Forge() {
                         )}
                       </thead>
                       <tbody>
-                        {displayRows.map(({ row, i: dataIndex, id }) => {
+                        {topPad > 0 && (
+                          <tr className="virt-spacer" aria-hidden data-testid="virt-spacer-top">
+                            <td
+                              colSpan={Math.max(1, headers.length + 1)}
+                              style={{ height: topPad, padding: 0, border: 'none' }}
+                            />
+                          </tr>
+                        )}
+                        {visibleRows.map(({ row, dataIndex, id }) => {
                           const rowInSel = Boolean(bounds && dataIndex >= bounds.r0 && dataIndex <= bounds.r1)
                           const isProv = highlightRows?.has(dataIndex)
                           const statusIdx = headers.findIndex((h) => /statut|status/i.test(h))
@@ -726,13 +782,20 @@ export default function Forge() {
                           const ifWarn =
                             /à vérifier|a verifier|warn|ko/i.test(statusVal) ||
                             (statusIdx < 0 &&
-                              headers.some((h, hi) => /€\/km|eur\/km|cout.*km/i.test(h) && parseFloat((row[hi] ?? '').replace(',', '.')) > 1.3))
+                              headers.some(
+                                (h, hi) =>
+                                  /€\/km|eur\/km|cout.*km/i.test(h) &&
+                                  parseFloat((row[hi] ?? '').replace(',', '.')) > 1.3,
+                              ))
                           return (
                             <tr
                               key={id}
-                              className={[isProv ? 'provenance-row' : '', ifWarn ? 'if-warn' : '']
-                                .filter(Boolean)
-                                .join(' ') || undefined}
+                              data-row-index={dataIndex}
+                              className={
+                                [isProv ? 'provenance-row' : '', ifWarn ? 'if-warn' : '']
+                                  .filter(Boolean)
+                                  .join(' ') || undefined
+                              }
                               data-provenance={isProv ? '1' : undefined}
                               data-if-warn={ifWarn ? '1' : undefined}
                             >
@@ -786,10 +849,21 @@ export default function Forge() {
                             </tr>
                           )
                         })}
-                        {displayRows.length === 0 && (
+                        {bottomPad > 0 && (
+                          <tr className="virt-spacer" aria-hidden data-testid="virt-spacer-bottom">
+                            <td
+                              colSpan={Math.max(1, headers.length + 1)}
+                              style={{ height: bottomPad, padding: 0, border: 'none' }}
+                            />
+                          </tr>
+                        )}
+                        {filteredCount === 0 && (
                           <tr>
                             <td className="rownum">—</td>
-                            <td colSpan={Math.max(1, headers.length)} style={{ color: 'var(--muted)', padding: 12 }}>
+                            <td
+                              colSpan={Math.max(1, headers.length)}
+                              style={{ color: 'var(--muted)', padding: 12 }}
+                            >
                               {headers.length === 0 ? 'Empty table' : 'No rows match filters'}
                             </td>
                           </tr>

@@ -337,7 +337,7 @@ a { color: inherit; text-decoration: none; }
 .grid-wrap { flex: 1; overflow: auto; }
 table.sheet { border-collapse: collapse; width: 100%; font-size: 12px; font-family: var(--mono); }
 table.sheet th, table.sheet td { border: 1px solid var(--border); padding: 4px 8px; white-space: nowrap; }
-table.sheet th { background: #f4f4f5; font-weight: 600; position: sticky; top: 0; }
+table.sheet th { background: #f4f4f5; font-weight: 600; position: sticky; height: 32px; box-sizing: border-box; }
 table.sheet .rownum, table.sheet .corner { background: #f4f4f5; color: var(--muted); text-align: center; width: 36px; }
 table.sheet td.selected { outline: 2px solid var(--accent); outline-offset: -2px; z-index: 1; }
 table.sheet td.in-range {
@@ -758,18 +758,31 @@ table.sheet td.has-formula::after {
 table.sheet td.precedent {
   background: #fef9c3;
 }
+table.sheet thead tr:nth-child(1) th {
+  top: 0;
+  z-index: 3;
+}
+table.sheet thead tr:nth-child(2) th {
+  top: 32px;
+  z-index: 2;
+}
 table.sheet tr.filter-row th {
-  background: #fafafa; padding: 4px; position: sticky; top: 56px; z-index: 1;
+  background: #fafafa;
+  padding: 4px;
+  position: sticky;
+  top: 64px;
+  z-index: 1;
+  height: 36px;
 }
 /* Keep corner cells stacked with their header row (avoid covering letter row) */
 table.sheet thead tr:first-child th.corner {
   position: sticky; top: 0; z-index: 4;
 }
 table.sheet thead tr:nth-child(2) th.corner {
-  position: sticky; top: 28px; z-index: 3;
+  position: sticky; top: 32px; z-index: 3;
 }
 table.sheet thead tr.filter-row th.corner {
-  position: sticky; top: 56px; z-index: 2;
+  position: sticky; top: 64px; z-index: 2;
 }
 
 .filter-input {
