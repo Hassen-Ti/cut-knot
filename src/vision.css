@@ -113,6 +113,29 @@ body {
   color: #0f172a;
   border-color: #e2e8f0;
 }
+.header-ghost-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+}
+.header-ghost-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.header-ghost-btn:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+  border-color: #e2e8f0;
+}
 
 /* —— Board canvas —— */
 .shell-canvas .canvas-main {
@@ -145,19 +168,30 @@ body {
   left: 12px;
   top: 12px;
   z-index: 30;
-  width: 56px;
+  width: 72px;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 8px;
+  padding: 8px 6px;
   background: #fff;
   border: 1px solid #e2e8f0;
   border-radius: 12px;
   box-shadow: var(--ck-shadow);
 }
+.board-floating-tools .panel.tools,
+.board-floating-tools .tools-board {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 0;
+  box-shadow: none;
+}
 .board-floating-tools .tool {
-  width: 44px;
-  height: 44px;
+  width: 100%;
+  min-height: 48px;
   border-radius: 10px;
   border: none;
   background: transparent;
@@ -166,14 +200,20 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
+  gap: 3px;
   cursor: pointer;
-  padding: 4px;
+  padding: 6px 2px;
+  overflow: visible;
 }
 .board-floating-tools .tool .tool-label {
-  font-size: 8px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1.1;
+  white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+  max-width: none;
 }
 .board-floating-tools .tool.active {
   background: #2563eb;
@@ -182,6 +222,49 @@ body {
 .board-floating-tools .tool:hover:not(.active) {
   background: #f1f5f9;
   color: #0f172a;
+}
+
+.board-zoom-pill {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 999px;
+  box-shadow: var(--ck-shadow);
+}
+.board-zoom-pill button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 700;
+  min-width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  cursor: pointer;
+  padding: 0 10px;
+}
+.board-zoom-pill button:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+.board-zoom-pill .zoom-pct {
+  min-width: 48px;
+  font-variant-numeric: tabular-nums;
+  color: #64748b;
+}
+.board-zoom-pill .zoom-fit {
+  border-left: 1px solid #e2e8f0;
+  margin-left: 2px;
+  padding-left: 12px;
+  color: #2563eb;
 }
 
 .board-canvas {
@@ -270,12 +353,19 @@ body {
 }
 .board-mini-table th {
   background: #f8fafc;
-  color: #64748b;
+  color: #475569;
   font-weight: 600;
   text-align: left;
   padding: 6px 8px;
   border-bottom: 1px solid #e2e8f0;
   white-space: nowrap;
+}
+.board-item.board-golden.is-apercu .board-mini-table th,
+.board-golden.is-apercu .board-mini-table th {
+  background: #f8fafc !important;
+  color: #475569 !important;
+  border-bottom: 1px solid #e2e8f0 !important;
+  border-color: #e2e8f0 !important;
 }
 .board-mini-table td {
   padding: 6px 8px;
@@ -421,6 +511,7 @@ body {
 
 /* Pinned comments */
 .board-pinned-comment {
+  position: absolute;
   background: #0f172a;
   color: #fff;
   border-radius: 10px;
@@ -430,38 +521,14 @@ body {
   line-height: 1.35;
   box-shadow: 0 8px 20px rgba(15, 23, 42, 0.25);
   pointer-events: none;
-  z-index: 20;
+  z-index: 25;
+  box-sizing: border-box;
 }
 .board-pinned-comment .author {
   color: #93c5fd;
   font-weight: 700;
   display: block;
   margin-bottom: 2px;
-}
-
-/* Project bar (discreet) */
-.board-project-dock {
-  position: absolute;
-  right: 12px;
-  top: 12px;
-  z-index: 30;
-  display: flex;
-  gap: 6px;
-}
-.board-project-dock button {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid #e2e8f0;
-  background: #fff;
-  color: #64748b;
-  cursor: pointer;
-  box-shadow: var(--ck-shadow);
-}
-.board-project-dock button:hover {
-  color: #0f172a;
-  border-color: #cbd5e1;
 }
 
 /* —— Forge Zoom Mode —— */
@@ -521,6 +588,102 @@ body {
   color: #0f172a;
   cursor: pointer;
   white-space: nowrap;
+}
+.forge-context-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+.forge-context-bar .ctx-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  margin-right: 4px;
+}
+.forge-context-bar button {
+  border: 1px solid #e2e8f0;
+  background: #fff;
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+  cursor: pointer;
+}
+.forge-context-bar button.primary {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+.forge-zoom .lab-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px 6px;
+  border-bottom: none;
+  background: #fff;
+}
+.forge-zoom .file-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1;
+}
+.forge-zoom .file-tab {
+  border: 1px solid #e2e8f0;
+  background: #fff;
+  color: #475569;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.forge-zoom .file-tab.active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #fff;
+}
+.forge-zoom .file-tab-import {
+  border: 1px dashed #cbd5e1;
+  background: #f8fafc;
+  color: #64748b;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.forge-zoom .file-tab-import:hover {
+  border-color: #94a3b8;
+  color: #0f172a;
+}
+.journal-annuler {
+  margin-left: auto;
+  flex-shrink: 0;
+  border: 1px solid #bbf7d0;
+  background: #fff;
+  color: #166534;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.journal-annuler:hover {
+  background: #dcfce7;
+}
+.journal-card.badge-ok {
+  /* green = validé — already via wid-done */
+}
+.journal-card.badge-transform {
+  /* blue = transformation — already via wid-current */
+}
+.journal-card.badge-error {
+  /* red = erreur — already via wid-deleted */
 }
 .forge-zoom-body {
   flex: 1;

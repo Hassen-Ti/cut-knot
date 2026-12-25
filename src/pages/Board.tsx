@@ -34,7 +34,7 @@ import {
   inboundGolden,
   isEditableType,
   isToggleable,
-  miniPreview,
+  miniPreviewColumns,
   rectsIntersect,
   rowCountOf,
   snap,
@@ -45,7 +45,17 @@ import {
   type ItemType,
   type SourceView,
 } from '../board/model.ts'
-import { Footer, Shell3, Tools, WhatIveDone, type ToolName } from '../components/Shell'
+import {
+  BOARD_TOOL_SHORTCUTS,
+  BOARD_TOOLS,
+  Footer,
+  Shell3,
+  Tools,
+  WhatIveDone,
+  useHeaderActions,
+  type BoardToolName,
+  type ToolName,
+} from '../components/Shell'
 import { ChartSvg } from '../components/ChartSvg'
 import { KPI_AGG_LABELS, KPI_AGGS, isKpiAgg, numericColumnNames, parseCsv } from '../csv/index.ts'
 import { AiProposal } from '../components/AiProposal'
@@ -175,6 +185,7 @@ export default function Board() {
     beginUndoable,
   } = useWorkspace()
   const navigate = useNavigate()
+  const setHeaderActions = useHeaderActions()
   const [tool, setTool] = useState<ToolName>('Select')
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -302,13 +313,29 @@ export default function Board() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const editing = editingId != null || (e.target as HTMLElement)?.isContentEditable
-      if (e.code === 'Space' && !editing) {
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
+      const typing =
+        editingId != null ||
+        target?.isContentEditable ||
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT'
+      if (e.code === 'Space' && !typing) {
         e.preventDefault()
         setSpaceDown(true)
         return
       }
-      if (editing) return
+      if (typing) return
+      const key = e.key.length === 1 ? e.key.toUpperCase() : e.key
+      const toolHit = (BOARD_TOOLS as readonly string[]).find(
+        (name) => BOARD_TOOL_SHORTCUTS[name as BoardToolName] === key,
+      )
+      if (toolHit && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault()
+        setTool(toolHit as ToolName)
+        return
+      }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault()
         const ids = selectedRef.current
@@ -1074,6 +1101,41 @@ export default function Board() {
   }
 
   useEffect(() => {
+    if (!setHeaderActions) return
+    setHeaderActions(
+      <>
+        <button
+          type="button"
+          className="header-ghost-btn"
+          data-testid="header-save"
+          onClick={() => void saveProject()}
+        >
+          Enregistrer
+        </button>
+        <button
+          type="button"
+          className="header-ghost-btn"
+          data-testid="header-open"
+          onClick={() => void openProject()}
+        >
+          Ouvrir
+        </button>
+        <button
+          type="button"
+          className="header-ghost-btn"
+          data-testid="header-export-csv"
+          onClick={() => void exportCsv()}
+        >
+          Export CSV
+        </button>
+      </>,
+    )
+    return () => setHeaderActions(null)
+    // Stable chrome: callbacks close over latest refs via function bodies.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setHeaderActions])
+
+  useEffect(() => {
     window.__cutknotBoard = {
       getState: () => {
         const snap = getWorkspace()
@@ -1278,30 +1340,36 @@ export default function Board() {
             <div className="board-floating-tools" data-testid="board-floating-tools" onPointerDown={(e) => e.stopPropagation()}>
               <Tools active={tool} onSelect={(t) => setTool(t as ToolName)} variant="board" />
             </div>
-            <div className="board-project-dock" onPointerDown={(e) => e.stopPropagation()}>
-              <button type="button" onClick={() => void saveProject()}>Enregistrer</button>
-              <button type="button" onClick={() => void openProject()}>Ouvrir</button>
-              <button type="button" onClick={() => void exportCsv()}>Export CSV</button>
-              {selectedIds.length === 1 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const id = selectedIds[0]!
-                    const text = window.prompt('Commentaire épinglé')
-                    if (text?.trim()) {
-                      addComment({ targetId: id, author: 'Vous', text: text.trim() })
-                      pushLog(`Commentaire sur « ${id} »`)
-                    }
-                  }}
-                >
-                  Commenter
-                </button>
-              )}
-              <button type="button" aria-label="Zoom arrière" onClick={() => zoomBy(-ZOOM_STEP)}>−</button>
-              <button type="button" title="Double-clic : 100%" onDoubleClick={zoomTo100} onClick={zoomToFit}>
+            <div
+              className="board-zoom-pill"
+              data-testid="board-zoom-pill"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <button type="button" aria-label="Zoom arrière" data-testid="zoom-out" onClick={() => zoomBy(-ZOOM_STEP)}>
+                −
+              </button>
+              <button
+                type="button"
+                className="zoom-pct"
+                title="Double-clic : 100%"
+                data-testid="zoom-pct"
+                onDoubleClick={zoomTo100}
+                onClick={zoomToFit}
+              >
                 {Math.round(zoom * 100)}%
               </button>
-              <button type="button" aria-label="Zoom avant" onClick={() => zoomBy(ZOOM_STEP)}>+</button>
+              <button type="button" aria-label="Zoom avant" data-testid="zoom-in" onClick={() => zoomBy(ZOOM_STEP)}>
+                +
+              </button>
+              <button
+                type="button"
+                className="zoom-fit"
+                data-testid="zoom-recenter"
+                title="Recentrer"
+                onClick={zoomToFit}
+              >
+                Recentrer
+              </button>
             </div>
             <div
               className={`board-canvas tool-${tool.toLowerCase()}${spaceDown ? ' panning' : ''}${connectorDraft ? ' connecting' : ''}${dropTargetId === 'canvas' ? ' is-drop-target' : ''}`}
@@ -1421,7 +1489,12 @@ export default function Board() {
                     const grid = item.cells
                     const isApercu = (item.type === 'source' || item.type === 'golden') && item.view === 'apercu'
                     const isChip = (item.type === 'source' || item.type === 'golden') && item.view !== 'apercu'
-                    const headers = grid?.[0] ?? []
+                    const mini =
+                      isApercu && grid
+                        ? miniPreviewColumns(grid)
+                        : { rows: [] as string[][], colIndices: [] as number[], hiddenCols: 0 }
+                    const headers = mini.rows[0] ?? grid?.[0] ?? []
+                    const fullHeaderCount = grid?.[0]?.length ?? 0
                     const kpiCols =
                       item.type === 'kpi'
                         ? numericColumnNames(
@@ -1538,19 +1611,19 @@ export default function Board() {
                                     <thead>
                                       <tr>
                                         {headers.map((cell, ci) => (
-                                          <th key={ci}>{cell}</th>
+                                          <th key={ci} title={cell}>
+                                            {cell}
+                                          </th>
                                         ))}
                                       </tr>
                                     </thead>
                                     <tbody>
-                                      {miniPreview(item.cells)
-                                        .slice(1)
-                                        .map((row, ri) => {
-                                          const isProv =
-                                            item.type === 'golden' &&
-                                            provenanceKpiId != null &&
-                                            provenanceRows.includes(ri)
-                                          return (
+                                      {mini.rows.slice(1).map((row, ri) => {
+                                        const isProv =
+                                          item.type === 'golden' &&
+                                          provenanceKpiId != null &&
+                                          provenanceRows.includes(ri)
+                                        return (
                                           <tr
                                             key={ri}
                                             data-row={row[0]}
@@ -1563,8 +1636,8 @@ export default function Board() {
                                               </td>
                                             ))}
                                           </tr>
-                                          )
-                                        })}
+                                        )
+                                      })}
                                     </tbody>
                                   </table>
                                 </div>
@@ -1574,6 +1647,11 @@ export default function Board() {
                                     {item.type === 'golden'
                                       ? ` · ${item.lostRows ?? 0} ligne${(item.lostRows ?? 0) === 1 ? '' : 's'} perdue${(item.lostRows ?? 0) === 1 ? '' : 's'}`
                                       : ' · Source'}
+                                    {mini.hiddenCols > 0
+                                      ? ` · +${mini.hiddenCols} col.`
+                                      : fullHeaderCount > headers.length
+                                        ? ` · +${fullHeaderCount - headers.length} col.`
+                                        : ''}
                                   </span>
                                   {item.type === 'golden' && (item.lostRows ?? 0) === 0 && (
                                     <span className="board-zero-loss" data-testid="zero-loss">
@@ -1768,9 +1846,9 @@ export default function Board() {
                   {comments.map((c) => {
                     const target = items.find((i) => i.id === c.targetId)
                     if (!target) return null
-                    // Fully above the KPI top-right corner (never into Chart below).
+                    // Top-right of the target card, fully above it (0px card overlap).
                     const left = Math.min(target.x + target.w - 200, canvasW - 220)
-                    const top = Math.max(4, target.y - 52)
+                    const top = Math.max(8, target.y - 58)
                     return (
                       <div
                         key={c.id}

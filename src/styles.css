@@ -950,9 +950,9 @@ table.sheet thead tr.filter-row th.corner {
   letter-spacing: 0.01em;
 }
 .board-golden.is-apercu .board-mini-table th {
-  background: #18181b;
-  color: #fafafa;
-  border-color: #27272a;
+  background: #f8fafc;
+  color: #475569;
+  border-color: #e2e8f0;
 }
 .board-golden.is-apercu .board-mini-table td {
   border-color: #e4e4e7;

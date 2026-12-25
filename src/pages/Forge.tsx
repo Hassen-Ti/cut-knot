@@ -618,7 +618,60 @@ export default function Forge() {
     }
   }
 
+  const applyActiveTool = () => {
+    if (forgeTool === 'Filter' || showFilter) {
+      applyFilters()
+      return
+    }
+    if (forgeTool === 'Sort') {
+      onSortBtn()
+      return
+    }
+    if (forgeTool === 'SUM') {
+      doSum()
+      return
+    }
+    if (forgeTool === 'IF') {
+      doIf()
+      return
+    }
+    if (forgeTool === 'GroupBy') {
+      doGroupBy()
+    }
+  }
+
+  const clearActiveTool = () => {
+    if (forgeTool === 'Filter' || showFilter) {
+      clearFilters()
+      return
+    }
+    setForgeTool('Select')
+    setShowFilter(false)
+    setStatusMsg(null)
+  }
+
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable)
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault()
+        const latest = log.find((entry) => entry.id && entry.state === 'done')
+        if (latest?.id && undo(latest.id)) setStatusMsg('Annulé')
+        return
+      }
+      if (e.key === 'Escape' && !typing) {
+        e.preventDefault()
+        navigate('/board')
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [log, navigate, undo])
+
   const forgeActiveTool = showFilter && forgeTool === 'Filter' ? 'Filter' : forgeTool
+  const showContextBar = forgeActiveTool !== 'Select'
 
   const widItems = log.slice(0, 12).map((entry) => ({
     id: entry.id,
@@ -654,24 +707,55 @@ export default function Forge() {
               ← Retour au canevas
             </button>
           </div>
+          {showContextBar && (
+            <div className="forge-context-bar" data-testid="forge-context-bar">
+              <span className="ctx-label">
+                {forgeActiveTool === 'Filter'
+                  ? 'Filtre'
+                  : forgeActiveTool === 'GroupBy'
+                    ? 'Grouper par'
+                    : forgeActiveTool}
+              </span>
+              <button
+                type="button"
+                className="primary"
+                data-testid="forge-appliquer"
+                onClick={applyActiveTool}
+              >
+                Appliquer
+              </button>
+              <button type="button" data-testid="forge-effacer" onClick={clearActiveTool}>
+                Effacer
+              </button>
+            </div>
+          )}
           <div className="forge-zoom-body">
             <div className="forge-zoom-sheet">
               <div className="lab-toolbar">
-                <div className="file-tabs">
+                <div className="file-tabs" role="tablist" aria-label="Feuilles">
                   {forgeTables.map((f) => (
                     <button
                       key={f.id}
                       type="button"
+                      role="tab"
+                      aria-selected={f.id === activeIdResolved}
                       className={`file-tab${f.id === activeIdResolved ? ' active' : ''}`}
+                      data-testid={`forge-tab-${f.id}`}
                       onClick={() => switchFile(f.id)}
                     >
                       {f.text}
                     </button>
                   ))}
+                  <button
+                    className="file-tab-import"
+                    type="button"
+                    data-testid="forge-import"
+                    onClick={() => void addFile()}
+                    title="Importer un fichier"
+                  >
+                    + Importer
+                  </button>
                 </div>
-                <button className="btn" type="button" onClick={() => void addFile()} title="Ajouter path/fichier">
-                  Ajouter path/fichier
-                </button>
               </div>
               {!active ? (
                 <div className="status-strip">
@@ -871,16 +955,6 @@ export default function Forge() {
                       </tbody>
                     </table>
                   </div>
-                  {showFilter && (
-                    <div className="filter-actions">
-                      <button className="btn primary" type="button" onClick={applyFilters}>
-                        Apply
-                      </button>
-                      <button className="btn" type="button" onClick={clearFilters}>
-                        Clear
-                      </button>
-                    </div>
-                  )}
                   <div className="forge-zoom-note">
                     Toute modification ici met aussitôt à jour les flèches, le KPI et le graphe sur le canevas.
                   </div>

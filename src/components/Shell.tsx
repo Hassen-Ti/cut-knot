@@ -1,9 +1,29 @@
-import { useEffect, useId, useRef, useState, type ReactNode, type SVGProps } from 'react'
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+  type SVGProps,
+} from 'react'
 import { Link, NavLink, useLocation } from 'react-router-dom'
 import { Panel, Group, Separator } from 'react-resizable-panels'
 
 /** Board tools for drag-and-drop data flow canvas. */
 export const BOARD_TOOLS = ['Select', 'Arrow', 'Source', 'Golden', 'KPI', 'Chart'] as const
+/** Keyboard shortcuts when Board focus is not in an input. */
+export const BOARD_TOOL_SHORTCUTS: Record<(typeof BOARD_TOOLS)[number], string> = {
+  Select: 'V',
+  Arrow: 'A',
+  Source: 'S',
+  Golden: 'G',
+  KPI: 'K',
+  Chart: 'C',
+}
 /** Data tools for Forge — labels match wireframe. */
 export const FORGE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'IF', 'GroupBy'] as const
 export const FORGE_TOOL_LABELS: Record<(typeof FORGE_TOOLS)[number], string> = {
@@ -13,6 +33,13 @@ export const FORGE_TOOL_LABELS: Record<(typeof FORGE_TOOLS)[number], string> = {
   SUM: 'SUM',
   IF: 'IF',
   GroupBy: 'Grouper par',
+}
+
+/** Slot for Board project actions inside the top header (ghost buttons). */
+export const HeaderActionsContext = createContext<Dispatch<SetStateAction<ReactNode>> | null>(null)
+
+export function useHeaderActions() {
+  return useContext(HeaderActionsContext)
 }
 
 /** @deprecated Prefer BOARD_TOOLS — kept for Board compat. */
@@ -137,7 +164,14 @@ function GearIcon() {
   )
 }
 
-export function AppHeader({ flux = 'Coût dernier km · Mars' }: { flux?: string }) {
+export function AppHeader({
+  flux = 'Coût dernier km · Mars',
+  actions,
+}: {
+  flux?: string
+  /** Ghost project actions (Enregistrer / Ouvrir / Export CSV) left of avatars. */
+  actions?: ReactNode
+}) {
   const location = useLocation()
   const onBoard = location.pathname.includes('board') || location.hash.includes('/board')
   const onForge = location.pathname.includes('forge') || location.hash.includes('/forge')
@@ -165,6 +199,11 @@ export function AppHeader({ flux = 'Coût dernier km · Mars' }: { flux?: string
         )}
       </div>
       <div className="header-right">
+        {canvasMode && actions ? (
+          <div className="header-ghost-actions" data-testid="header-ghost-actions">
+            {actions}
+          </div>
+        ) : null}
         {canvasMode && (
           <>
             <div className="avatar-stack" aria-label="Collaborateurs">
@@ -240,23 +279,36 @@ export function Tools({
   }
 
   return (
-    <aside className={`panel tools${variant === 'board' ? ' tools-board' : ''}`}>
-      {list.map((t) => (
-        <button
-          key={t}
-          className={`tool${active === t ? ' active' : ''}`}
-          type="button"
-          aria-pressed={active === t}
-          onClick={() => onSelect?.(t)}
-        >
-          {isPaletteTool(t) ? <ToolMark name={t} /> : <span className="ico" aria-hidden="true" />}
-          <span className="tool-label">
-            {variant === 'forge' && (FORGE_TOOLS as readonly string[]).includes(t)
-              ? FORGE_TOOL_LABELS[t as ForgeToolName]
-              : t}
-          </span>
-        </button>
-      ))}
+    <aside
+      className={`panel tools${variant === 'board' ? ' tools-board' : ''}`}
+      role="toolbar"
+      aria-label={variant === 'board' ? 'Outils Board' : 'Outils'}
+    >
+      {list.map((t) => {
+        const shortcut =
+          variant === 'board' && (BOARD_TOOLS as readonly string[]).includes(t)
+            ? BOARD_TOOL_SHORTCUTS[t as BoardToolName]
+            : undefined
+        const label =
+          variant === 'forge' && (FORGE_TOOLS as readonly string[]).includes(t)
+            ? FORGE_TOOL_LABELS[t as ForgeToolName]
+            : t
+        return (
+          <button
+            key={t}
+            className={`tool${active === t ? ' active' : ''}`}
+            type="button"
+            aria-pressed={active === t}
+            title={shortcut ? `${label} (${shortcut})` : label}
+            data-testid={variant === 'board' ? `board-tool-${t}` : undefined}
+            data-shortcut={shortcut}
+            onClick={() => onSelect?.(t)}
+          >
+            {isPaletteTool(t) ? <ToolMark name={t} /> : <span className="ico" aria-hidden="true" />}
+            <span className="tool-label">{label}</span>
+          </button>
+        )
+      })}
       {onTidy && (
         <button className="tool tool-tidy" type="button" onClick={onTidy} title="Snap & pack">
           <span className="ico ico-tidy" aria-hidden="true" />
@@ -301,35 +353,55 @@ export function WhatIveDone({
       </div>
       {!journal && <div className="wid-day">{day}</div>}
       <ul className={`wid-list${journal ? ' journal-list' : ''}`}>
-        {items.map((x, i) => {
-          const state = x.state ?? 'done'
-          const canUndo = Boolean(onUndo && x.id && state === 'done')
-          return (
-            <li
-              key={x.id ?? `${i}-${x.t}-${x.a}`}
-              className={`wid-${state}${canUndo ? ' wid-undoable' : ''}${journal ? ' journal-card' : ''}`}
-              data-testid={`wid-${state}`}
-              title={canUndo ? 'Cliquer pour annuler' : undefined}
-              onClick={() => {
-                if (canUndo && x.id) onUndo!(x.id)
-              }}
-            >
-              {journal ? (
-                <>
-                  <span className="journal-mark" aria-hidden>
-                    {state === 'done' ? '✓' : state === 'current' ? '●' : '✕'}
-                  </span>
-                  <span className="a">{x.a}</span>
-                </>
-              ) : (
-                <>
-                  <span className="t">{x.t}</span>
-                  <span className="a">{x.a}</span>
-                </>
-              )}
-            </li>
-          )
-        })}
+        {(() => {
+          const latestUndoId = items.find((x) => onUndo && x.id && (x.state ?? 'done') === 'done')?.id
+          return items.map((x, i) => {
+            const state = x.state ?? 'done'
+            const canUndo = Boolean(onUndo && x.id && state === 'done')
+            const isLatestUndo = Boolean(canUndo && x.id && x.id === latestUndoId)
+            return (
+              <li
+                key={x.id ?? `${i}-${x.t}-${x.a}`}
+                className={`wid-${state}${canUndo ? ' wid-undoable' : ''}${journal ? ' journal-card' : ''}${
+                  state === 'done' ? ' badge-ok' : state === 'current' ? ' badge-transform' : ' badge-error'
+                }`}
+                data-testid={`wid-${state}`}
+                title={canUndo ? 'Cliquer pour annuler' : undefined}
+                onClick={() => {
+                  if (canUndo && x.id) onUndo!(x.id)
+                }}
+              >
+                {journal ? (
+                  <>
+                    <span className="journal-mark" aria-hidden>
+                      {state === 'done' ? '✓' : state === 'current' ? '●' : '✕'}
+                    </span>
+                    <span className="a">{x.a}</span>
+                    {isLatestUndo ? (
+                      <button
+                        type="button"
+                        className="journal-annuler"
+                        data-testid="journal-annuler"
+                        aria-label="Annuler cette étape"
+                        onClick={(ev) => {
+                          ev.stopPropagation()
+                          if (x.id) onUndo!(x.id)
+                        }}
+                      >
+                        Annuler
+                      </button>
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    <span className="t">{x.t}</span>
+                    <span className="a">{x.a}</span>
+                  </>
+                )}
+              </li>
+            )
+          })
+        })()}
       </ul>
     </aside>
   )

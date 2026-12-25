@@ -72,7 +72,7 @@ export const GRID = 8
 export const CHIP_H = 36
 export const APERCU_W = 300
 export const APERCU_H = 200
-export const GOLDEN_APERCU_W = 380
+export const GOLDEN_APERCU_W = 420
 export const GOLDEN_APERCU_H = 230
 export const KPI_W = 280
 export const KPI_H = 200
@@ -84,6 +84,7 @@ export const ZOOM_STEP = 0.1
 export const MAX_SOURCES = 10
 export const EMPTY_SOURCE_LABEL = 'Choisir CSV'
 export const MINI_PREVIEW_ROWS = 3
+export const MINI_PREVIEW_COLS = 5
 
 export function chipWidth(text: string) {
   return Math.max(112, Math.min(280, 44 + text.length * 7.5))
@@ -244,6 +245,43 @@ export function miniPreview(cells: string[][] | undefined, maxRows = MINI_PREVIE
   const header = cells[0] ?? []
   const body = cells.slice(1, 1 + maxRows)
   return [header, ...body]
+}
+
+/** Prefer ID + informative columns so Board minis stay readable. */
+export function selectMiniColumnIndices(headers: string[], maxCols = MINI_PREVIEW_COLS): number[] {
+  if (headers.length <= maxCols) return headers.map((_, i) => i)
+  const scored = headers.map((h, i) => {
+    const name = h.toLowerCase()
+    let score = 0
+    if (i === 0) score += 12
+    if (/^id|id[_ ]|tournée|tournee/.test(name)) score += 10
+    if (/montant|€|eur/.test(name)) score += 9
+    if (/^km$|kilom/.test(name)) score += 8
+    if (/zone|région|region/.test(name)) score += 7
+    if (/date/.test(name)) score += 6
+    if (/stop/.test(name)) score += 5
+    if (/véhicule|vehicule|type/.test(name)) score += 4
+    return { i, score }
+  })
+  scored.sort((a, b) => b.score - a.score || a.i - b.i)
+  return scored
+    .slice(0, maxCols)
+    .map((s) => s.i)
+    .sort((a, b) => a - b)
+}
+
+export function miniPreviewColumns(
+  cells: string[][] | undefined,
+  maxRows = MINI_PREVIEW_ROWS,
+  maxCols = MINI_PREVIEW_COLS,
+): { rows: string[][]; colIndices: number[]; hiddenCols: number } {
+  const full = miniPreview(cells, maxRows)
+  if (!full.length) return { rows: [], colIndices: [], hiddenCols: 0 }
+  const headers = full[0] ?? []
+  const colIndices = selectMiniColumnIndices(headers, maxCols)
+  const hiddenCols = Math.max(0, headers.length - colIndices.length)
+  const rows = full.map((row) => colIndices.map((i) => row[i] ?? ''))
+  return { rows, colIndices, hiddenCols }
 }
 
 export function rowCountOf(cells: string[][] | undefined): number {

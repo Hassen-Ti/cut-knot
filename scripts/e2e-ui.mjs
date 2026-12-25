@@ -106,11 +106,12 @@ try {
   await page.evaluate((fx) => {
     const api = window.__cutknotBoard
     api.reset()
-    const s1 = api.createSource(140, 64)
-    const s2 = api.createSource(140, 300)
-    const g1 = api.createGolden(500, 160)
-    const k1 = api.createKpi(960, 48)
-    const ch1 = api.createChart(960, 360)
+    // Dock (~84px) + open whitespace for Join / Ratio / Grouper pills
+    const s1 = api.createSource(168, 64)
+    const s2 = api.createSource(168, 300)
+    const g1 = api.createGolden(580, 160)
+    const k1 = api.createKpi(1100, 88)
+    const ch1 = api.createChart(1100, 400)
     api.loadFromText(s1, 'tournees.csv', fx.tournees)
     api.loadFromText(s2, 'couts.csv', fx.couts)
     api.setView(s1, 'apercu')
@@ -134,11 +135,17 @@ try {
 
   await sleep(400)
 
-  await test('header brand + flux + share present', async () => {
+  await test('header brand + flux + share + ghost project actions', async () => {
     assert.ok(await page.locator('.brand').count())
     assert.ok(await page.getByTestId('flux-pill').count())
     assert.ok(await page.getByTestId('btn-share').count())
     assert.ok(await page.getByTestId('btn-settings').count())
+    assert.ok(await page.getByTestId('header-ghost-actions').count())
+    assert.ok(await page.getByTestId('header-save').count())
+    assert.ok(await page.getByTestId('header-open').count())
+    assert.ok(await page.getByTestId('header-export-csv').count())
+    assert.ok(await page.getByTestId('board-zoom-pill').count())
+    assert.ok(await page.getByTestId('zoom-recenter').count())
   })
 
   await test('source, golden, kpi, chart cards render', async () => {
@@ -208,6 +215,98 @@ try {
     assert.equal(hit.overlap, false, JSON.stringify(hit))
   })
 
+  await test('pinned comment overlaps no header/toolbar/zoom/card', async () => {
+    const hit = await page.evaluate(() => {
+      const comment = document.querySelector('[data-testid="pinned-comment"]')
+      if (!comment) return { error: 'no comment' }
+      const c = comment.getBoundingClientRect()
+      const box = { x: c.x, y: c.y, width: c.width, height: c.height }
+      const overlap = (a, b) =>
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+      const selectors = [
+        '[data-testid="app-header"]',
+        '[data-testid="header-ghost-actions"]',
+        '[data-testid="board-floating-tools"]',
+        '[data-testid="board-zoom-pill"]',
+        '.board-item',
+      ]
+      const offenders = []
+      for (const sel of selectors) {
+        for (const el of document.querySelectorAll(sel)) {
+          if (el === comment || comment.contains(el)) continue
+          const r = el.getBoundingClientRect()
+          const b = { x: r.x, y: r.y, width: r.width, height: r.height }
+          if (overlap(box, b)) {
+            offenders.push(el.getAttribute('data-testid') || el.getAttribute('data-item-type') || sel)
+          }
+        }
+      }
+      return { offenders }
+    })
+    assert.deepEqual(hit.offenders, [], JSON.stringify(hit))
+  })
+
+  await test('tool dock labels are not clipped', async () => {
+    const hit = await page.evaluate(() => {
+      const btns = [...document.querySelectorAll('[data-testid="board-floating-tools"] .tool')]
+      return btns.map((btn) => {
+        const label = btn.querySelector('.tool-label')
+        return {
+          text: label?.textContent?.trim() ?? '',
+          clipped: btn.scrollWidth > btn.clientWidth + 1 || (label ? label.scrollWidth > label.clientWidth + 1 : false),
+          scrollWidth: btn.scrollWidth,
+          clientWidth: btn.clientWidth,
+        }
+      })
+    })
+    assert.ok(hit.length >= 6, JSON.stringify(hit))
+    for (const row of hit) {
+      assert.equal(row.clipped, false, JSON.stringify(row))
+      assert.ok(row.text.length > 0 && !row.text.includes('…') && !/\.\.\.$/.test(row.text), row.text)
+    }
+  })
+
+  await test('zoom pill and dock do not overlap cards', async () => {
+    const hit = await page.evaluate(() => {
+      const overlap = (a, b) =>
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+      const boxOf = (el) => {
+        const r = el.getBoundingClientRect()
+        return { x: r.x, y: r.y, width: r.width, height: r.height }
+      }
+      const cards = [...document.querySelectorAll('.board-item')].map((el) => ({
+        type: el.getAttribute('data-item-type'),
+        ...boxOf(el),
+      }))
+      const dock = document.querySelector('[data-testid="board-floating-tools"]')
+      const zoom = document.querySelector('[data-testid="board-zoom-pill"]')
+      if (!dock || !zoom) return { error: 'missing chrome' }
+      const dockBox = boxOf(dock)
+      const zoomBox = boxOf(zoom)
+      return {
+        dockOverlaps: cards.filter((c) => overlap(dockBox, c)).map((c) => c.type),
+        zoomOverlaps: cards.filter((c) => overlap(zoomBox, c)).map((c) => c.type),
+        dockZoomOverlap: overlap(dockBox, zoomBox),
+      }
+    })
+    assert.deepEqual(hit.dockOverlaps, [], JSON.stringify(hit))
+    assert.deepEqual(hit.zoomOverlaps, [], JSON.stringify(hit))
+    assert.equal(hit.dockZoomOverlap, false, JSON.stringify(hit))
+  })
+
+  await test('board tool keyboard shortcuts switch active tool', async () => {
+    // Click empty canvas (right of dock, above cards) so shortcuts are not swallowed by inputs.
+    await page.locator('[data-testid="board-canvas"]').click({ position: { x: 420, y: 24 } })
+    await page.keyboard.press('KeyK')
+    await sleep(80)
+    const kpiActive = await page.getByTestId('board-tool-KPI').getAttribute('aria-pressed')
+    assert.equal(kpiActive, 'true')
+    await page.keyboard.press('KeyV')
+    await sleep(80)
+    const selectActive = await page.getByTestId('board-tool-Select').getAttribute('aria-pressed')
+    assert.equal(selectActive, 'true')
+  })
+
   await test('no horizontal document overflow', async () => {
     const overflow = await page.evaluate(() => {
       const doc = document.documentElement
@@ -259,13 +358,28 @@ try {
     const filter = page.getByTestId('forge-tool-Filter')
     if (await filter.count()) await filter.click()
     await sleep(100)
+    assert.ok(await page.getByTestId('forge-context-bar').count())
+    assert.ok(await page.getByTestId('forge-appliquer').count())
+    assert.ok(await page.getByTestId('forge-effacer').count())
     assert.ok(await page.locator('.journal-panel, .forge-journal-wrap').count())
+    assert.ok(await page.locator('.file-tab').count())
+    assert.ok(await page.getByTestId('forge-import').count())
     const refuse = page.getByTestId('ai-refuse')
     if (await refuse.count()) {
       await refuse.click()
       await sleep(50)
       assert.equal(await page.getByTestId('ai-journal-proposal').count(), 0)
     }
+  })
+
+  await test('Escape from Forge Zoom returns to Board', async () => {
+    await page.locator('[data-testid="forge-zoom"]').click({ position: { x: 40, y: 40 } })
+    await page.keyboard.press('Escape')
+    await page.waitForSelector('.board-canvas', { timeout: 10000 })
+    assert.ok((await page.locator('[data-item-type="kpi"]').count()) >= 1)
+    // Re-enter Forge for remaining Forge assertions
+    await page.getByTestId('agrandir-editer').first().click()
+    await page.waitForSelector('[data-testid="forge-zoom"]', { timeout: 10000 })
   })
 
   await test('Forge row 1 is not occluded by sticky thead/filter', async () => {
@@ -338,6 +452,49 @@ try {
     assert.ok(after && after.trim().length > 0)
     void before
   })
+
+  // Fresh 1440×900 vision screenshots for PR
+  const shotDir = '/opt/cursor/artifacts'
+  await fs.mkdir(shotDir, { recursive: true })
+  await page.evaluate((fx) => {
+    const api = window.__cutknotBoard
+    api.reset()
+    const s1 = api.createSource(168, 64)
+    const s2 = api.createSource(168, 300)
+    const g1 = api.createGolden(580, 160)
+    const k1 = api.createKpi(1100, 88)
+    const ch1 = api.createChart(1100, 400)
+    api.loadFromText(s1, 'tournees.csv', fx.tournees)
+    api.loadFromText(s2, 'couts.csv', fx.couts)
+    api.setView(s1, 'apercu')
+    api.setView(s2, 'apercu')
+    api.setView(g1, 'apercu')
+    api.connect(s1, g1)
+    api.connect(s2, g1)
+    api.connect(g1, k1)
+    api.connect(g1, ch1)
+    api.setKpiPicker(k1, {
+      agg: 'ratio',
+      numerator: 'Montant',
+      denominator: 'Km',
+      title: 'KPI · COÛT MOYEN AU KM',
+    })
+    api.setChartKind(ch1, 'bar_vertical')
+    api.addComment(k1, 'Karim', 'Validé avec la facture mars.')
+    const canvas = document.querySelector('.board-canvas')
+    if (canvas) {
+      canvas.scrollLeft = 0
+      canvas.scrollTop = 0
+    }
+  }, fixtures)
+  await sleep(500)
+  await page.screenshot({ path: `${shotDir}/lot2-board-vision.png`, fullPage: false })
+  await page.getByTestId('agrandir-editer').first().click()
+  await page.waitForSelector('[data-testid="forge-zoom"]', { timeout: 10000 })
+  const filterBtn = page.getByTestId('forge-tool-Filter')
+  if (await filterBtn.count()) await filterBtn.click()
+  await sleep(400)
+  await page.screenshot({ path: `${shotDir}/lot2-forge-zoom.png`, fullPage: false })
 
   await browser.close()
 } finally {
