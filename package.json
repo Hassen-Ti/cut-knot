@@ -11,12 +11,14 @@
     "build": "tsc -b && vite build",
     "build:electron": "node scripts/build-electron.mjs",
     "dist:win": "tsc -b && ELECTRON=1 vite build && npm run build:electron && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win zip --x64 --publish never",
-    "test:csv": "node --experimental-strip-types --test scripts/csv-unit.test.ts scripts/ai-engine.test.ts scripts/engine-conformance.test.ts",
-    "test:electron": "npm run test:csv && npm run build:electron && ELECTRON=1 vite build && node scripts/electron-smoke.mjs",
+    "test:csv": "node --experimental-strip-types --test scripts/csv-unit.test.ts scripts/ai-engine.test.ts scripts/engine-conformance.test.ts scripts/quality-metrics.test.ts",
+    "test:quality": "node --experimental-strip-types --test scripts/quality-metrics.test.ts",
+    "test:electron": "npm run test:csv && npm run build:electron && ELECTRON=1 vite build && CUT_KNOT_AI_FIXTURE=1 node scripts/electron-smoke.mjs",
     "lint": "oxlint",
     "preview": "vite preview"
   },
   "dependencies": {
+    "fflate": "^0.8.2",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-resizable-panels": "^4.14.2",

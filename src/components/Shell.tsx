@@ -3,9 +3,9 @@ import { Link, NavLink } from 'react-router-dom'
 import { Panel, Group, Separator } from 'react-resizable-panels'
 
 /** Board tools for drag-and-drop data flow canvas. */
-export const BOARD_TOOLS = ['Select', 'Arrow', 'Source', 'Golden', 'KPI'] as const
+export const BOARD_TOOLS = ['Select', 'Arrow', 'Source', 'Golden', 'KPI', 'Chart'] as const
 /** Data tools for Forge. */
-export const FORGE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'IF'] as const
+export const FORGE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'IF', 'GroupBy'] as const
 
 /** @deprecated Prefer BOARD_TOOLS — kept for Board compat. */
 export const TOOLS = BOARD_TOOLS
@@ -70,6 +70,14 @@ function ToolMark({ name }: { name: PaletteTool }) {
           <path d="M6 16.2V9.5M10 16.2V5.2M14 16.2V11" />
         </svg>
       )
+    case 'Chart':
+      return (
+        <svg {...props}>
+          <path d="M3.5 16.2h13" />
+          <path d="M5.5 12.5v3.2M9.5 8.2v7.5M13.5 5.5v10.2" />
+          <path d="M5.5 12.5 9.5 8.2 13.5 5.5" />
+        </svg>
+      )
     case 'Filter':
       return (
         <svg {...props}>
@@ -94,6 +102,13 @@ function ToolMark({ name }: { name: PaletteTool }) {
           <path d="M4.5 4v12M4.5 10h5.2l4.8-4.6M9.7 10l4.8 4.6" />
         </svg>
       )
+    case 'GroupBy':
+      return (
+        <svg {...props}>
+          <path d="M4 5.5h12M4 10h8M4 14.5h10" />
+          <path d="M14.5 8.5v5M12.5 11.5h4" />
+        </svg>
+      )
     default: {
       const _exhaustive: never = name
       return _exhaustive
@@ -111,6 +126,7 @@ export function AppHeader() {
         <NavLink to="/board">Board</NavLink>
         <NavLink to="/golden">Golden</NavLink>
         <NavLink to="/kpi">KPI</NavLink>
+        <NavLink to="/settings">Réglages</NavLink>
       </nav>
     </header>
   )
@@ -158,24 +174,48 @@ export function Tools({
   )
 }
 
-type WidItem = { t: string; a: string; state?: 'current' | 'done' | 'deleted' }
+type WidItem = {
+  id?: string
+  t: string
+  a: string
+  state?: 'current' | 'done' | 'deleted'
+}
 
-export function WhatIveDone({ scope, day, items }: { scope: string; day: string; items: WidItem[] }) {
+export function WhatIveDone({
+  scope,
+  day,
+  items,
+  onUndo,
+}: {
+  scope: string
+  day: string
+  items: WidItem[]
+  /** Undo a done entry by log id (from What I've done). */
+  onUndo?: (id: string) => void
+}) {
   return (
     <aside className="panel">
       <div className="panel-title">What I&apos;ve done <span>· {scope}</span></div>
       <div className="wid-day">{day}</div>
       <ul className="wid-list">
-        {items.map((x, i) => (
-          <li
-            key={`${i}-${x.t}-${x.a}`}
-            className={x.state ? `wid-${x.state}` : undefined}
-            style={x.state === 'deleted' ? { pointerEvents: 'none' } : undefined}
-          >
-            <span className="t">{x.t}</span>
-            <span className="a">{x.a}</span>
-          </li>
-        ))}
+        {items.map((x, i) => {
+          const state = x.state ?? 'done'
+          const canUndo = Boolean(onUndo && x.id && state === 'done')
+          return (
+            <li
+              key={x.id ?? `${i}-${x.t}-${x.a}`}
+              className={`wid-${state}${canUndo ? ' wid-undoable' : ''}`}
+              data-testid={`wid-${state}`}
+              title={canUndo ? 'Cliquer pour annuler' : undefined}
+              onClick={() => {
+                if (canUndo && x.id) onUndo!(x.id)
+              }}
+            >
+              <span className="t">{x.t}</span>
+              <span className="a">{x.a}</span>
+            </li>
+          )
+        })}
       </ul>
     </aside>
   )

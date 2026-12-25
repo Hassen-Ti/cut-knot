@@ -6,6 +6,7 @@ import Board from './pages/Board'
 import AddFiles from './pages/AddFiles'
 import Golden from './pages/Golden'
 import Kpi from './pages/Kpi'
+import Settings from './pages/Settings'
 import './styles.css'
 
 export default function App() {
@@ -22,6 +23,7 @@ export default function App() {
           <Route path="/add-files" element={<AddFiles />} />
           <Route path="/golden" element={<Golden />} />
           <Route path="/kpi" element={<Kpi />} />
+          <Route path="/settings" element={<Settings />} />
           {/* legacy aliases */}
           <Route path="/laboratoire" element={<Navigate to="/forge" replace />} />
           <Route path="/atelier" element={<Navigate to="/board" replace />} />

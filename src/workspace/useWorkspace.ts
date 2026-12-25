@@ -1,12 +1,20 @@
 import { useCallback, useSyncExternalStore } from 'react'
 import type { BoardItem, Connector } from '../board/model.ts'
+import type { PinnedComment } from '../engine/project.ts'
 import {
+  addPinnedComment,
   applyEngineCells,
   applyWorkspaceConnectors,
   applyWorkspaceItems,
+  beginUndoable,
+  clearProvenance,
+  exportProjectJson,
   getWorkspace,
+  importProjectJson,
   pushWorkspaceLog,
+  setProvenance,
   subscribeWorkspace,
+  undoLogEntry,
   workspaceTables,
   type TimelineEntry,
   type WorkspaceState,
@@ -21,7 +29,15 @@ export type WorkspaceApi = WorkspaceState & {
   applyConnectors: (next: Connector[]) => void
   applyCells: (id: string, cells: string[][] | undefined) => void
   pushLog: (action: string, state?: TimelineEntry['state']) => void
+  /** Snapshot + log before a reversible Forge/AI mutation. */
+  beginUndoable: (action: string, state?: TimelineEntry['state']) => string
+  undo: (logId: string) => boolean
   tables: () => BoardItem[]
+  addComment: (comment: Omit<PinnedComment, 'id' | 'createdAt'> & { id?: string }) => PinnedComment
+  setKpiProvenance: (kpiId: string | null, rowIndices: number[]) => void
+  clearKpiProvenance: () => void
+  exportJson: (zoom?: number) => string
+  importJson: (json: string, path?: string | null) => void
 }
 
 export function useWorkspace(): WorkspaceApi {
@@ -43,7 +59,32 @@ export function useWorkspace(): WorkspaceApi {
     pushWorkspaceLog(action, entryState)
   }, [])
 
+  const begin = useCallback((action: string, entryState?: TimelineEntry['state']) => {
+    return beginUndoable(action, entryState)
+  }, [])
+
+  const undo = useCallback((logId: string) => undoLogEntry(logId), [])
+
   const tables = useCallback(() => workspaceTables(), [])
+
+  const addComment = useCallback(
+    (comment: Omit<PinnedComment, 'id' | 'createdAt'> & { id?: string }) => addPinnedComment(comment),
+    [],
+  )
+
+  const setKpiProvenance = useCallback((kpiId: string | null, rowIndices: number[]) => {
+    setProvenance(kpiId, rowIndices)
+  }, [])
+
+  const clearKpiProvenance = useCallback(() => {
+    clearProvenance()
+  }, [])
+
+  const exportJson = useCallback((zoom?: number) => exportProjectJson(zoom), [])
+
+  const importJson = useCallback((json: string, path?: string | null) => {
+    importProjectJson(json, path)
+  }, [])
 
   return {
     ...state,
@@ -51,6 +92,13 @@ export function useWorkspace(): WorkspaceApi {
     applyConnectors,
     applyCells,
     pushLog,
+    beginUndoable: begin,
+    undo,
     tables,
+    addComment,
+    setKpiProvenance,
+    clearKpiProvenance,
+    exportJson,
+    importJson,
   }
 }

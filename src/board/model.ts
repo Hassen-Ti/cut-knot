@@ -1,6 +1,7 @@
+import type { ChartKind, ChartSeriesResult } from '../engine/charts.ts'
 import type { KpiAgg } from '../csv/kpi.ts'
 
-export type ItemType = 'arrow' | 'source' | 'golden' | 'kpi'
+export type ItemType = 'arrow' | 'source' | 'golden' | 'kpi' | 'chart'
 export type SourceView = 'chip' | 'apercu'
 export type JoinStatus = 'no-key'
 
@@ -16,7 +17,7 @@ export type BoardItem = {
   view?: SourceView
   measure?: string
   spark?: number[]
-  chartKind?: 'spark' | 'bars'
+  chartKind?: 'spark' | 'bars' | ChartKind
   filePath?: string
   stale?: boolean
   error?: string
@@ -42,6 +43,20 @@ export type BoardItem = {
    * this Golden. A mismatch means Sources changed and the lock must drop.
    */
   forgeLockKey?: string
+  /** Chart block: category column on the linked sheet. */
+  chartCategoryColumn?: string
+  /** Chart block: value column. */
+  chartValueColumn?: string
+  /** Chart block: series / second axis column (stacked, heatmap). */
+  chartSeriesColumn?: string
+  /** Chart block: scatter X. */
+  chartXColumn?: string
+  /** Chart block: scatter Y. */
+  chartYColumn?: string
+  /** Computed chart series (engine). */
+  chartSeries?: ChartSeriesResult
+  /** Zero-loss badge for mini sheets (orphanRightRows on last join). */
+  lostRows?: number
 }
 
 export type Connector = {
@@ -49,6 +64,8 @@ export type Connector = {
   type: 'connector'
   fromId: string
   toId: string
+  /** Optional arrow label (Join · ID, Ratio, Grouper · Zone). */
+  label?: string
 }
 
 export const GRID = 8
@@ -59,11 +76,14 @@ export const GOLDEN_APERCU_W = 640
 export const GOLDEN_APERCU_H = 204
 export const KPI_W = 200
 export const KPI_H = 168
+export const CHART_W = 260
+export const CHART_H = 200
 export const ZOOM_MIN = 0.25
 export const ZOOM_MAX = 2
 export const ZOOM_STEP = 0.1
 export const MAX_SOURCES = 10
 export const EMPTY_SOURCE_LABEL = 'Choisir CSV'
+export const MINI_PREVIEW_ROWS = 3
 
 export function chipWidth(text: string) {
   return Math.max(112, Math.min(280, 44 + text.length * 7.5))
@@ -125,7 +145,7 @@ export function canvasPoint(el: HTMLDivElement, clientX: number, clientY: number
 }
 
 export function isEditableType(type: ItemType) {
-  return type === 'source' || type === 'golden' || type === 'kpi'
+  return type === 'source' || type === 'golden' || type === 'kpi' || type === 'chart'
 }
 
 export function isToggleable(type: ItemType) {
@@ -143,6 +163,11 @@ export function fileBaseName(filePath: string) {
 
 export function isCsvFileName(name: string) {
   return name.toLowerCase().endsWith('.csv')
+}
+
+export function isSpreadsheetFileName(name: string) {
+  const lower = name.toLowerCase()
+  return lower.endsWith('.csv') || lower.endsWith('.xlsx')
 }
 
 export function inboundSourceArrows(
@@ -172,4 +197,30 @@ export function inboundGolden(
     if (from?.type === 'golden') return from
   }
   return undefined
+}
+
+/** Sheet (Golden or Source) feeding a chart / KPI. */
+export function inboundSheet(
+  targetId: string,
+  items: BoardItem[],
+  connectors: Connector[],
+): BoardItem | undefined {
+  const byId = new Map(items.map((it) => [it.id, it]))
+  for (const connector of connectors) {
+    if (connector.toId !== targetId) continue
+    const from = byId.get(connector.fromId)
+    if (from?.type === 'golden' || from?.type === 'source') return from
+  }
+  return undefined
+}
+
+export function miniPreview(cells: string[][] | undefined, maxRows = MINI_PREVIEW_ROWS): string[][] {
+  if (!cells || cells.length === 0) return []
+  const header = cells[0] ?? []
+  const body = cells.slice(1, 1 + maxRows)
+  return [header, ...body]
+}
+
+export function rowCountOf(cells: string[][] | undefined): number {
+  return Math.max(0, (cells?.length ?? 1) - 1)
 }

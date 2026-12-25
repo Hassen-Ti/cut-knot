@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { pickCsvFile } from '../board/files.ts'
 import {
   EMPTY_SOURCE_LABEL,
@@ -67,20 +67,39 @@ function cellsFromTable(headers: string[], rows: string[][]): string[][] {
 }
 
 export default function Forge() {
-  const { items, log, applyItems, applyConnectors, applyCells, pushLog, tables } = useWorkspace()
+  const {
+    items,
+    log,
+    applyItems,
+    applyConnectors,
+    applyCells,
+    pushLog,
+    tables,
+    beginUndoable,
+    undo,
+    provenanceRows,
+    provenanceKpiId,
+  } = useWorkspace()
   const forgeTables = tables()
+  const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const tableParam = searchParams.get('table')
 
   const [activeId, setActiveId] = useState<string | null>(null)
   const active = forgeTables.find((t) => t.id === activeId) ?? forgeTables[0] ?? null
   const activeIdResolved = active?.id ?? null
 
   useEffect(() => {
+    if (tableParam && forgeTables.some((t) => t.id === tableParam)) {
+      setActiveId(tableParam)
+      return
+    }
     if (!activeIdResolved) {
       setActiveId(null)
       return
     }
     if (activeId !== activeIdResolved) setActiveId(activeIdResolved)
-  }, [activeId, activeIdResolved])
+  }, [activeId, activeIdResolved, tableParam, forgeTables])
 
   const { headers, rows } = useMemo(
     () => (active ? tableFromItem(active) : { headers: [] as string[], rows: [] as string[][] }),
@@ -169,8 +188,8 @@ export default function Forge() {
         pushLog(result.log)
         return null
       }
+      beginUndoable(result.log, forge.tool === 'GroupBy' || forge.tool === 'Filter' ? 'current' : 'done')
       applyCells(table.id, result.cells)
-      pushLog(result.log)
 
       if (result.kpi) {
         const kpiItem: BoardItem = {
@@ -222,7 +241,7 @@ export default function Forge() {
       }
       return result
     },
-    [applyCells, applyConnectors, applyItems, pushLog],
+    [applyCells, applyConnectors, applyItems, beginUndoable, pushLog],
   )
 
   const runForge = useCallback(
@@ -274,11 +293,11 @@ export default function Forge() {
       if (sel.r < 0 || sel.r >= body.length || sel.c < 0 || sel.c >= headersNow.length) return false
       body[sel.r]![sel.c] = trimmed
       committedBar.current = trimmed
+      beginUndoable(`Edited ${colLetter(sel.c)}${sel.r + 1} (${body.length} → ${body.length} lignes)`)
       applyCells(active.id, cellsFromTable(headersNow, body))
-      pushLog(`Edited ${colLetter(sel.c)}${sel.r + 1} (${body.length} → ${body.length} lignes)`)
       return true
     },
-    [active, applyCells, pushLog],
+    [active, applyCells, beginUndoable],
   )
 
   const applyBar = useCallback(() => {
@@ -451,6 +470,23 @@ export default function Forge() {
     runForge({ tool: 'SUM', column })
   }
 
+  const doGroupBy = () => {
+    const valueCol = selected?.c ?? -1
+    const valueColumn = valueCol >= 0 ? headers[valueCol] : undefined
+    const categoryColumn =
+      headers.find((h) => /zone|région|region|cat|type/i.test(h)) ?? headers[0]
+    if (!valueColumn || !categoryColumn) {
+      setStatusMsg('GroupBy — sélectionnez une colonne numérique (catégorie auto)')
+      return
+    }
+    runForge({
+      tool: 'GroupBy',
+      categoryColumn,
+      valueColumn,
+      agg: 'sum',
+    })
+  }
+
   const doIf = () => {
     const kmIdx = headers.findIndex((h) => /^km$/i.test(h))
     const targetCol = kmIdx >= 0 ? kmIdx : selected?.c ?? 0
@@ -534,12 +570,22 @@ export default function Forge() {
       doIf()
       return
     }
+    if (t === 'GroupBy') {
+      doGroupBy()
+      return
+    }
   }
 
   const forgeActiveTool = showFilter ? 'Filter' : 'Select'
 
-  const widItems = log.slice(0, 12).map((entry) => ({ t: entry.t, a: entry.a }))
+  const widItems = log.slice(0, 12).map((entry) => ({
+    id: entry.id,
+    t: entry.t,
+    a: entry.a,
+    state: entry.state,
+  }))
   const dayLabel = nowHHMM()
+  const highlightRows = provenanceKpiId ? new Set(provenanceRows) : null
 
   return (
     <Shell3
@@ -551,7 +597,17 @@ export default function Forge() {
       }}
       center={
         <section className="panel">
-          <div className="panel-title">Forge</div>
+          <div className="panel-title forge-title-row">
+            <span>MODE ZOOM · {active?.text ?? 'Forge'} (édition directe)</span>
+            <button
+              type="button"
+              className="btn forge-back-btn"
+              data-testid="retour-canevas"
+              onClick={() => navigate('/board')}
+            >
+              ← Retour au canevas
+            </button>
+          </div>
           <div className="lab-toolbar">
             <div className="file-tabs">
               {forgeTables.map((f) => (
@@ -652,8 +708,9 @@ export default function Forge() {
                   <tbody>
                     {displayRows.map(({ row, i: dataIndex, id }) => {
                       const rowInSel = Boolean(bounds && dataIndex >= bounds.r0 && dataIndex <= bounds.r1)
+                      const isProv = highlightRows?.has(dataIndex)
                       return (
-                        <tr key={id}>
+                        <tr key={id} className={isProv ? 'provenance-row' : undefined} data-provenance={isProv ? '1' : undefined}>
                           <td
                             className={`rownum${rowInSel ? ' in-sel' : ''}`}
                             onMouseDown={(e) => onRowNumMouseDown(e, dataIndex)}
@@ -715,13 +772,22 @@ export default function Forge() {
           )}
         </section>
       }
-      wid={<WhatIveDone scope={scope} day={dayLabel} items={widItems} />}
+      wid={
+        <WhatIveDone
+          scope={scope}
+          day={dayLabel}
+          items={widItems}
+          onUndo={(id) => {
+            if (undo(id)) setStatusMsg('Annulé')
+          }}
+        />
+      }
       footer={
         <Footer
           placeholder="Demande à l'IA une action sur les données…"
           action={
-            <Link className="btn primary" to="/golden">
-              Vers Golden source
+            <Link className="btn primary" to="/board">
+              ← Retour au canevas
             </Link>
           }
         />

@@ -2,10 +2,12 @@
 
 import { executeAction } from '../ai/engine.ts'
 import { computeKpi, formatMeasure, kpiSkippedWarning } from '../csv/kpi.ts'
+import { executeGroupBy } from './groupby.ts'
 import type {
   EngineForgeResponse,
   EngineTable,
   ForgeFilterRequest,
+  ForgeGroupByRequest,
   ForgeIfRequest,
   ForgeRequest,
   ForgeSortRequest,
@@ -180,6 +182,24 @@ function runIf(cells: EngineTable, forge: ForgeIfRequest): EngineForgeResponse {
   }
 }
 
+function runGroupBy(cells: EngineTable, forge: ForgeGroupByRequest): EngineForgeResponse {
+  const result = executeGroupBy(cells, {
+    categoryColumn: forge.categoryColumn,
+    valueColumn: forge.valueColumn,
+    agg: forge.agg,
+  })
+  return {
+    op: 'forge',
+    ok: true,
+    cells: result.cells,
+    tool: 'GroupBy',
+    beforeRows: result.beforeRows,
+    afterRows: result.afterRows,
+    affectedRows: result.afterRows,
+    log: result.log,
+  }
+}
+
 export function executeForge(cells: EngineTable, forge: ForgeRequest): EngineForgeResponse {
   switch (forge.tool) {
     case 'Select':
@@ -192,6 +212,8 @@ export function executeForge(cells: EngineTable, forge: ForgeRequest): EngineFor
       return runSum(cells, forge)
     case 'IF':
       return runIf(cells, forge)
+    case 'GroupBy':
+      return runGroupBy(cells, forge)
     default: {
       const _exhaustive: never = forge
       return _exhaustive

@@ -585,6 +585,79 @@ async function runAiAcceptHarness(win: BrowserWindow) {
   }
 }
 
+async function runLot2VisionShots(win: BrowserWindow) {
+  const tournees = process.env.CUT_KNOT_FIXTURE_TOURNEES
+  const couts = process.env.CUT_KNOT_FIXTURE_COUTS
+  if (!tournees || !couts) return
+
+  await win.webContents.executeJavaScript(`window.location.hash = '#/board'`)
+  await waitForSelector(win, '.board-canvas')
+  await waitForBoardApi(win)
+
+  await win.webContents.executeJavaScript(`
+    (async () => {
+      const api = window.__cutknotBoard
+      if (!api) throw new Error('board hook missing')
+      api.reset()
+      const s1 = api.createSource(16, 16)
+      const s2 = api.createSource(16, 210)
+      const g1 = api.createGolden(440, 80)
+      const k1 = api.createKpi(1100, 40)
+      const ch1 = api.createChart(1100, 230)
+      await api.loadFromPath(s1, ${JSON.stringify(tournees)})
+      await api.loadFromPath(s2, ${JSON.stringify(couts)})
+      api.setView(s1, 'apercu')
+      api.setView(s2, 'apercu')
+      api.setView(g1, 'apercu')
+      api.connect(s1, g1)
+      api.connect(s2, g1)
+      api.connect(g1, k1)
+      api.connect(g1, ch1)
+      api.setKpiPicker(k1, {
+        agg: 'ratio',
+        numerator: 'Montant',
+        denominator: 'Km',
+        title: 'KPI · COÛT MOYEN AU KM',
+      })
+      api.setChartKind(ch1, 'bar_vertical')
+      api.addComment(k1, 'Karim', 'Validé avec la facture mars.')
+      // Fit canvas so Sources → Golden → KPI/Chart are all visible
+      const canvas = document.querySelector('.board-canvas')
+      if (canvas) {
+        canvas.scrollLeft = 0
+        canvas.scrollTop = 0
+      }
+      const fit = document.querySelector('.board-zoom-fit')
+      if (fit instanceof HTMLElement) fit.click()
+      return { g1 }
+    })()
+  `)
+
+  await sleep(700)
+  await shot(win, 'lot2-board-vision.png')
+  const boardVision = process.env.CUT_KNOT_SCREENSHOT
+  if (boardVision) {
+    const image = await win.webContents.capturePage()
+    await fs.promises.writeFile(boardVision, image.toPNG())
+  }
+
+  await win.webContents.executeJavaScript(`
+    (() => {
+      const api = window.__cutknotBoard
+      const g = api.getState().items.find((i) => i.type === 'golden')
+      if (g) api.zoomToForge(g.id)
+    })()
+  `)
+  await waitForSelector(win, '.sheet')
+  await sleep(500)
+  await shot(win, 'lot2-forge-zoom.png')
+  const forgeVision = process.env.CUT_KNOT_SCREENSHOT_FORGE
+  if (forgeVision) {
+    const image = await win.webContents.capturePage()
+    await fs.promises.writeFile(forgeVision, image.toPNG())
+  }
+}
+
 export async function runDesktopHarness(win: BrowserWindow) {
   try {
     await waitForSelector(win, '.header')
@@ -593,6 +666,7 @@ export async function runDesktopHarness(win: BrowserWindow) {
       await runBoardImport(win)
       await runAiAcceptHarness(win)
       await runForgeHarness(win)
+      await runLot2VisionShots(win)
     }
     if (process.env.CUT_KNOT_SCREENSHOT || process.env.CUT_KNOT_SCREENSHOT_FORGE) {
       await takeScreenshots(win)

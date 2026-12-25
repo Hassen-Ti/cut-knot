@@ -1,9 +1,19 @@
 import { joinAggregateLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
 import { computeKpi, defaultKpiSpec, formatMeasure, kpiSkippedWarning, type KpiSpec } from '../csv/kpi.ts'
 import {
+  CHART_KINDS,
+  computeChartSeries,
+  isChartKind,
+  type ChartKind,
+  type ChartSpec,
+} from '../engine/charts.ts'
+import {
+  CHART_H,
+  CHART_W,
   goldenChipLabel,
   goldenDims,
   inboundGolden,
+  inboundSheet,
   inboundSourceArrows,
   sourceDims,
   type BoardItem,
@@ -116,6 +126,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         joinStatus: undefined,
         joinNote: undefined,
         orphanWarning: undefined,
+        lostRows: 0,
         forgeLocked: undefined,
         forgeLockKey: undefined,
         stale: Boolean(item.cells) || Boolean(item.stale),
@@ -132,6 +143,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         joinStatus: undefined,
         joinNote: undefined,
         orphanWarning: undefined,
+        lostRows: 0,
         forgeLocked: undefined,
         forgeLockKey: undefined,
         stale: watchedStale,
@@ -147,6 +159,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         joinStatus: undefined,
         joinNote: undefined,
         orphanWarning: `Impossible de joindre plus de 2 Sources (${inbound.length} connectées)`,
+        lostRows: 0,
         forgeLocked: undefined,
         forgeLockKey: undefined,
         stale: watchedStale,
@@ -167,6 +180,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       joinStatus,
       joinNote: joinAggregateLog(right.text, aggregatedRightRows),
       orphanWarning: joinOrphanLog(right.text, orphanRightRows),
+      lostRows: orphanRightRows,
       forgeLocked: undefined,
       forgeLockKey: undefined,
       stale: watchedStale,
@@ -175,7 +189,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     }
   })
 
-  return goldens.map((item) => {
+  const withKpis = goldens.map((item) => {
     if (item.type !== 'kpi') return item
     const golden = inboundGolden(item.id, goldens, connectors)
     if (!golden) {
@@ -198,6 +212,57 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       kpiDenominator: spec.denominator ?? item.kpiDenominator,
       kpiReady: true,
       kpiSkippedWarning: kpiSkippedWarning(result, spec),
+    }
+  })
+
+  return withKpis.map((item) => {
+    if (item.type !== 'chart') return item
+    const sheet = inboundSheet(item.id, withKpis, connectors)
+    const kind: ChartKind =
+      item.chartKind && isChartKind(String(item.chartKind))
+        ? (item.chartKind as ChartKind)
+        : CHART_KINDS[0]
+    if (!sheet?.cells || sheet.cells.length < 2) {
+      return {
+        ...item,
+        chartKind: kind,
+        chartSeries: undefined,
+        w: CHART_W,
+        h: CHART_H,
+      }
+    }
+    const headers = sheet.cells[0] ?? []
+    const numericGuess =
+      headers.find((h) => /montant|km|cout|coût|€/i.test(h)) ?? headers[headers.length - 1] ?? ''
+    const categoryGuess =
+      headers.find((h) => /zone|région|region|cat|type|id/i.test(h)) ?? headers[0] ?? ''
+    const seriesGuess =
+      headers.find((h) => h !== categoryGuess && /type|serie|series|cat/i.test(h)) ??
+      headers.find((h) => h !== categoryGuess && h !== numericGuess) ??
+      categoryGuess
+    const spec: ChartSpec = {
+      kind,
+      categoryColumn: item.chartCategoryColumn ?? categoryGuess,
+      valueColumn: item.chartValueColumn ?? numericGuess,
+      seriesColumn: item.chartSeriesColumn ?? seriesGuess,
+      xColumn: item.chartXColumn ?? item.chartCategoryColumn ?? categoryGuess,
+      yColumn: item.chartYColumn ?? item.chartValueColumn ?? numericGuess,
+      agg: 'sum',
+      bins: 5,
+    }
+    const chartSeries = computeChartSeries(sheet.cells, spec)
+    return {
+      ...item,
+      chartKind: kind,
+      chartCategoryColumn: spec.categoryColumn,
+      chartValueColumn: spec.valueColumn,
+      chartSeriesColumn: spec.seriesColumn,
+      chartXColumn: spec.xColumn,
+      chartYColumn: spec.yColumn,
+      chartSeries,
+      spark: chartSeries.values,
+      w: CHART_W,
+      h: CHART_H,
     }
   })
 }

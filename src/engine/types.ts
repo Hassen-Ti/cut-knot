@@ -3,6 +3,8 @@
 import type { AiAction, CreateKpiAction } from '../ai/actions.ts'
 import type { JoinKey } from '../csv/join.ts'
 import type { KpiAgg, KpiSpec } from '../csv/kpi.ts'
+import type { ChartSeriesResult, ChartSpec } from './charts.ts'
+import type { GroupByAgg } from './groupby.ts'
 
 export type EngineTable = string[][]
 
@@ -61,16 +63,24 @@ export type ForgeIfRequest = {
   targetColumn: string
 }
 
+export type ForgeGroupByRequest = {
+  tool: 'GroupBy'
+  categoryColumn: string
+  valueColumn: string
+  agg: GroupByAgg
+}
+
 export type ForgeRequest =
   | ForgeSelectRequest
   | ForgeFilterRequest
   | ForgeSortRequest
   | ForgeSumRequest
   | ForgeIfRequest
+  | ForgeGroupByRequest
 
 export type ForgeToolName = ForgeRequest['tool']
 
-export const FORGE_ENGINE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'IF'] as const
+export const FORGE_ENGINE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'IF', 'GroupBy'] as const
 
 export type EngineLoadCsvRequest = {
   op: 'load_csv'
@@ -81,6 +91,26 @@ export type EngineLoadCsvBytesRequest = {
   op: 'load_csv_bytes'
   /** Raw file bytes as base64 — encoding detection stays in the engine. */
   bytesBase64: string
+}
+
+export type EngineLoadXlsxBytesRequest = {
+  op: 'load_xlsx_bytes'
+  /** Raw .xlsx file bytes as base64. */
+  bytesBase64: string
+}
+
+export type EngineComputeChartRequest = {
+  op: 'compute_chart'
+  cells: EngineTable
+  spec: ChartSpec
+}
+
+export type EngineGroupByRequest = {
+  op: 'group_by'
+  cells: EngineTable
+  categoryColumn: string
+  valueColumn: string
+  agg: GroupByAgg
 }
 
 export type EngineLeftJoinRequest = {
@@ -113,8 +143,11 @@ export type EngineForgeRequest = {
 export type EngineRequest =
   | EngineLoadCsvRequest
   | EngineLoadCsvBytesRequest
+  | EngineLoadXlsxBytesRequest
   | EngineLeftJoinRequest
   | EngineComputeKpiRequest
+  | EngineComputeChartRequest
+  | EngineGroupByRequest
   | EngineAiActionRequest
   | EngineForgeRequest
 
@@ -146,6 +179,40 @@ export type EngineLoadCsvBytesResponse = {
   beforeRows: number
   afterRows: number
   affectedRows: number
+  log: string
+}
+
+export type EngineLoadXlsxBytesResponse = {
+  op: 'load_xlsx_bytes'
+  ok: true
+  cells: EngineTable
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+}
+
+export type EngineComputeChartResponse = {
+  op: 'compute_chart'
+  ok: true
+  cells: EngineTable
+  chart: ChartSeriesResult
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  log: string
+}
+
+export type EngineGroupByResponse = {
+  op: 'group_by'
+  ok: true
+  cells: EngineTable
+  beforeRows: number
+  afterRows: number
+  affectedRows: number
+  skippedCells: number
+  skippedByColumn: Record<string, number>
+  total: number
   log: string
 }
 
@@ -216,8 +283,11 @@ export type EngineErrorResponse = {
 export type EngineResponse =
   | EngineLoadCsvResponse
   | EngineLoadCsvBytesResponse
+  | EngineLoadXlsxBytesResponse
   | EngineLeftJoinResponse
   | EngineComputeKpiResponse
+  | EngineComputeChartResponse
+  | EngineGroupByResponse
   | EngineAiActionResponse
   | EngineForgeResponse
   | EngineErrorResponse
