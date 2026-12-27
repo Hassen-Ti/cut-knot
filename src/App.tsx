@@ -1,5 +1,6 @@
 import { Component, useState, type ReactNode } from 'react'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
+import { Notices } from './components/Notices'
 import { AppHeader, HeaderActionsContext } from './components/Shell'
 import Source from './pages/Source'
 import Forge from './pages/Forge'
@@ -46,6 +47,7 @@ export default function App() {
     <HeaderActionsContext.Provider value={setHeaderActions}>
       <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
         <AppHeader actions={headerActions} />
+        <Notices />
         <div style={{ flex: 1, minHeight: 0 }}>
           <ScreenBoundary path={pathname}>
             <Routes>

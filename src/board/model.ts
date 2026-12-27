@@ -15,6 +15,8 @@ export type JoinReport = {
   key: string
   /** Rows of `other` that shared a key and were added together. */
   duplicates: number
+  /** Text found among the numbers added together, so left out (absent in older projects). */
+  ignored?: number
   /** Rows of `main` that found nothing in `other`. */
   unmatched: number
   /** Rows of `other` that no row of `main` asked for. */
@@ -35,6 +37,8 @@ export type BoardItem = {
   spark?: number[]
   chartKind?: 'spark' | 'bars' | ChartKind
   filePath?: string
+  /** Fingerprint of the cells read from `filePath`, to notice that the file changed since. */
+  fileKey?: string
   stale?: boolean
   /** Source: unreadable file. Golden: why it could not be built — it then has no cells. */
   error?: string
@@ -219,6 +223,7 @@ export function isSpreadsheetFileName(name: string) {
 
 /** Why an arrow cannot be drawn, or null. `exceptId` is the arrow being moved. */
 export function connectorRefusal(
+  items: BoardItem[],
   connectors: Connector[],
   fromId: string,
   toId: string,
@@ -228,7 +233,23 @@ export function connectorRefusal(
   const duplicate = connectors.some(
     (c) => c.id !== exceptId && c.fromId === fromId && c.toId === toId,
   )
-  return duplicate ? 'Ces deux blocs sont déjà reliés' : null
+  if (duplicate) return 'Ces deux blocs sont déjà reliés'
+  const from = items.find((it) => it.id === fromId)
+  const to = items.find((it) => it.id === toId)
+  if (to?.type === 'golden' && from?.type !== 'source') {
+    return "Une Golden ne se remplit qu'à partir de Sources"
+  }
+  if (to?.type === 'kpi' || to?.type === 'chart') {
+    const others = connectors.filter((c) => c.id !== exceptId)
+    if (from && isSheet(from) && inboundSheets(toId, items, others).length > 0) {
+      return `Un ${to.type === 'kpi' ? 'KPI' : 'graphe'} ne lit qu'une seule feuille : joignez d'abord les Sources dans une Golden`
+    }
+  }
+  return null
+}
+
+function isSheet(item: BoardItem): boolean {
+  return item.type === 'golden' || item.type === 'source'
 }
 
 /** Sources feeding a Golden, each one once even if an old project holds a double arrow. */
@@ -247,19 +268,33 @@ export function inboundSourceArrows(
   return inbound
 }
 
+/**
+ * Sheets (Goldens or Sources) wired to a chart / KPI. Only the first one is read: older
+ * projects may hold several. Their KPIs only read Goldens, so a Golden comes first there.
+ */
+export function inboundSheets(
+  targetId: string,
+  items: BoardItem[],
+  connectors: Connector[],
+): BoardItem[] {
+  const byId = new Map(items.map((it) => [it.id, it]))
+  const sheets: BoardItem[] = []
+  for (const connector of connectors) {
+    if (connector.toId !== targetId) continue
+    const from = byId.get(connector.fromId)
+    if (from && isSheet(from) && !sheets.includes(from)) sheets.push(from)
+  }
+  if (byId.get(targetId)?.type !== 'kpi') return sheets
+  return [...sheets.filter((s) => s.type === 'golden'), ...sheets.filter((s) => s.type !== 'golden')]
+}
+
 /** Sheet (Golden or Source) feeding a chart / KPI. */
 export function inboundSheet(
   targetId: string,
   items: BoardItem[],
   connectors: Connector[],
 ): BoardItem | undefined {
-  const byId = new Map(items.map((it) => [it.id, it]))
-  for (const connector of connectors) {
-    if (connector.toId !== targetId) continue
-    const from = byId.get(connector.fromId)
-    if (from?.type === 'golden' || from?.type === 'source') return from
-  }
-  return undefined
+  return inboundSheets(targetId, items, connectors)[0]
 }
 
 export function miniPreview(cells: string[][] | undefined, maxRows = MINI_PREVIEW_ROWS): string[][] {

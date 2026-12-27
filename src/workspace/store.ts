@@ -1,7 +1,12 @@
 /** Shared workspace state — Board, Forge, Golden, and KPIs stay in sync. */
 
-import { goldenForgeLockKey, recomputeBoard, upgradeForgeLockKeys } from '../board/compute.ts'
-import { inboundSourceArrows, type BoardItem, type Connector } from '../board/model.ts'
+import {
+  goldenForgeLockKey,
+  markSourceAndGoldensStale,
+  recomputeBoard,
+  upgradeForgeLockKeys,
+} from '../board/compute.ts'
+import { fileBaseName, type BoardItem, type Connector } from '../board/model.ts'
 import type { JoinFanout } from '../csv/fanout.ts'
 import {
   emptyProject,
@@ -18,11 +23,20 @@ export type TimelineEntry = {
   state?: 'current' | 'done' | 'deleted'
 }
 
+/** Something that happened to a sheet by itself, told on every screen. */
+export type Notice = {
+  /** 'file': changed on disk. 'forge': Forge work replaced. */
+  kind: 'file' | 'forge'
+  itemId: string
+  text: string
+}
+
 export type WorkspaceState = {
   items: BoardItem[]
   connectors: Connector[]
   log: TimelineEntry[]
   comments: PinnedComment[]
+  notices: Notice[]
   nextId: number
   /** Body-row indices highlighted via KPI provenance (on linked Golden). */
   provenanceRows: number[]
@@ -51,6 +65,7 @@ let state: WorkspaceState = {
   connectors: [],
   log: [...defaultLog],
   comments: [],
+  notices: [],
   nextId: 1,
   provenanceRows: [],
   provenanceKpiId: null,
@@ -143,7 +158,40 @@ export function pushWorkspaceLog(action: string, entryState: TimelineEntry['stat
   return entry
 }
 
+function addNotice(notice: Notice) {
+  const others = state.notices.filter((n) => n.kind !== notice.kind || n.itemId !== notice.itemId)
+  state = { ...state, notices: [...others, notice] }
+  pushWorkspaceLog(notice.text)
+}
+
+/** Notices that still hold: undoing the action or reading the file again answers them. */
+export function liveNotices(): Notice[] {
+  return state.notices.filter((notice) => {
+    const item = state.items.find((it) => it.id === notice.itemId)
+    return item !== undefined && (notice.kind === 'file' ? item.stale === true : !item.forgeLocked)
+  })
+}
+
+export function dismissNotices() {
+  state = { ...state, notices: [] }
+  emit()
+}
+
+/** Goldens whose Forge work was dropped because their Sources changed. */
+function noticeLostForgeWork(prev: BoardItem[], next: BoardItem[], ending: string) {
+  for (const item of next) {
+    if (item.type !== 'golden' || item.forgeLocked) continue
+    if (!prev.some((row) => row.id === item.id && row.forgeLocked)) continue
+    addNotice({
+      kind: 'forge',
+      itemId: item.id,
+      text: `Les modifications faites dans Forge sur « ${item.text} » ont été remplacées${ending}`,
+    })
+  }
+}
+
 function logNewJoinNotes(prev: BoardItem[], next: BoardItem[]) {
+  noticeLostForgeWork(prev, next, ' (Ctrl+Z pour les retrouver)')
   for (const item of next) {
     if (item.type === 'golden') {
       const before = prev.find((row) => row.id === item.id)
@@ -191,13 +239,38 @@ export function setWorkspaceItemsRaw(items: BoardItem[]) {
   emit()
 }
 
+/**
+ * The file behind a Source changed on disk. The table shown is outdated whatever is undone
+ * later, so the undo snapshots of that same file carry the mark too.
+ */
+export function markSourceFileChanged(sourceId: string, filePath: string) {
+  const sameFile = (item: BoardItem) =>
+    item.id === sourceId && item.type === 'source' && item.filePath === filePath
+  if (!state.items.some(sameFile)) return
+  for (const snap of history) {
+    snap.items = snap.items.map((item) => (sameFile(item) ? { ...item, stale: true } : item))
+  }
+  // Not a change made by the user: nothing new to save.
+  state = {
+    ...state,
+    items: recomputeBoard(
+      markSourceAndGoldensStale(state.items, state.connectors, sourceId),
+      state.connectors,
+    ),
+  }
+  addNotice({
+    kind: 'file',
+    itemId: sourceId,
+    text: `« ${fileBaseName(filePath)} » a changé sur le disque : les chiffres viennent de l'ancienne version`,
+  })
+}
+
 export function patchWorkspaceItem(id: string, patch: Partial<BoardItem>) {
   applyWorkspaceItems(state.items.map((item) => (item.id === id ? { ...item, ...patch } : item)))
 }
 
 /**
  * Apply Engine cells onto a Source or Golden.
- * Sources clear forge locks on downstream Goldens (fresh rejoin).
  * Goldens keep forgeLocked so KPI recompute uses the materialized table.
  * `fanout`: columns of the new `cells` copied by a join; omit when they did not change.
  */
@@ -211,16 +284,10 @@ export function applyEngineCells(
   const joinFanout = fanout ?? target.joinFanout
   if (target.type === 'source') {
     applyWorkspaceItems(
-      state.items.map((item) => {
-        if (item.id === id) return { ...item, cells, joinFanout, error: undefined, stale: false }
-        if (item.type === 'golden' && item.forgeLocked) {
-          const watches = inboundSourceArrows(item.id, state.items, state.connectors).some(
-            (source) => source.id === id,
-          )
-          if (watches) return { ...item, forgeLocked: undefined, forgeLockKey: undefined }
-        }
-        return item
-      }),
+      // Still outdated if the file changed on disk: only reading it again clears that mark.
+      state.items.map((item) =>
+        item.id === id ? { ...item, cells, joinFanout, error: undefined } : item,
+      ),
     )
     return
   }
@@ -341,6 +408,7 @@ export function loadProject(project: CutKnotProject, projectPath?: string | null
     connectors: project.connectors,
     log: project.log.length > 0 ? project.log : [...defaultLog],
     comments: project.comments ?? [],
+    notices: [],
     nextId: project.nextId || 1,
     provenanceRows: [],
     provenanceKpiId: null,
@@ -349,6 +417,7 @@ export function loadProject(project: CutKnotProject, projectPath?: string | null
     savedRevision: 0,
   }
   emit()
+  noticeLostForgeWork(project.items, computed, " à l'ouverture : ses Sources avaient changé")
 }
 
 export function hasUnsavedWork(): boolean {
@@ -376,6 +445,7 @@ export function resetWorkspace() {
     connectors: [],
     log: [...defaultLog],
     comments: [],
+    notices: [],
     nextId: 1,
     provenanceRows: [],
     provenanceKpiId: null,

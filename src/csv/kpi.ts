@@ -1,5 +1,5 @@
 import { isOverlapColumn, onceCounter, overlapReason, type JoinFanout } from './fanout.ts'
-import { numericColumnNames, parseNumber } from './numbers.ts'
+import { numericColumnNames, parseNumber, Total } from './numbers.ts'
 
 export const KPI_AGGS = ['sum', 'mean', 'count', 'ratio'] as const
 export type KpiAgg = (typeof KPI_AGGS)[number]
@@ -37,6 +37,8 @@ export type KpiResult = {
   repeatedCells?: number
   /** Ratio only: rows left out because their denominator is blank. */
   blankDenominatorRows?: number
+  /** Ratio only: rows left out because their numerator is blank. */
+  blankNumeratorRows?: number
   /** Why there is no value — always set when `value` is null. */
   reason?: string
 }
@@ -78,7 +80,7 @@ export function computeKpi(
       const once = onceCounter(headers, spec.column, fanout)
       let skippedCells = 0
       let repeatedCells = 0
-      let sum = 0
+      const sum = new Total()
       let count = 0
       for (const row of cells.slice(1)) {
         const raw = row[idx] ?? ''
@@ -87,7 +89,7 @@ export function computeKpi(
         if (n === null) {
           skippedCells++
         } else if (once(row)) {
-          sum += n
+          sum.add(n)
           count++
         } else {
           repeatedCells++
@@ -97,7 +99,7 @@ export function computeKpi(
       if (count === 0) {
         return { value: null, skippedCells, repeatedCells, reason: `Aucun nombre dans « ${spec.column} »` }
       }
-      return { value: spec.agg === 'mean' ? sum / count : sum, skippedCells, repeatedCells }
+      return { value: spec.agg === 'mean' ? sum.value / count : sum.value, skippedCells, repeatedCells }
     }
     case 'ratio': {
       const idxA = columnIndex(headers, spec.numerator)
@@ -106,21 +108,25 @@ export function computeKpi(
       if (idxB < 0) return missing(spec.denominator)
       const onceA = onceCounter(headers, spec.numerator, fanout)
       const onceB = onceCounter(headers, spec.denominator, fanout)
-      let sumA = 0
-      let sumB = 0
+      const totalA = new Total()
+      const totalB = new Total()
       let skippedA = 0
       let skippedB = 0
       let repeatedCells = 0
       let blankDenominatorRows = 0
+      let blankNumeratorRows = 0
       for (const row of cells.slice(1)) {
         const rawA = row[idxA] ?? ''
-        if (rawA.trim() === '') continue
+        const rawB = row[idxB] ?? ''
+        if (rawA.trim() === '') {
+          if (parseNumber(rawB) !== null) blankNumeratorRows++
+          continue
+        }
         const a = parseNumber(rawA)
         if (a === null) {
           skippedA++
           continue
         }
-        const rawB = row[idxB] ?? ''
         if (rawB.trim() === '') {
           blankDenominatorRows++
           continue
@@ -130,20 +136,22 @@ export function computeKpi(
           skippedB++
           continue
         }
-        if (onceA(row)) sumA += a
+        if (onceA(row)) totalA.add(a)
         else repeatedCells++
-        if (onceB(row)) sumB += b
+        if (onceB(row)) totalB.add(b)
         else repeatedCells++
       }
+      const sumB = totalB.value
       const skippedByColumn: Record<string, number> = {}
       if (skippedA > 0 && spec.numerator) skippedByColumn[spec.numerator] = skippedA
       if (skippedB > 0 && spec.denominator) skippedByColumn[spec.denominator] = skippedB
       return {
-        value: sumB === 0 ? null : sumA / sumB,
+        value: sumB === 0 ? null : totalA.value / sumB,
         skippedCells: skippedA + skippedB,
         skippedByColumn,
         repeatedCells,
         blankDenominatorRows,
+        blankNumeratorRows,
         reason: sumB === 0 ? `Division impossible : total de « ${spec.denominator} » nul` : undefined,
       }
     }
@@ -165,9 +173,14 @@ const SUM_FORMAT = new Intl.NumberFormat('fr-FR', {
   minimumFractionDigits: 0,
 })
 
+/** Rounding 0,004 to two decimals would show 0. */
+const SMALL_FORMAT = new Intl.NumberFormat('fr-FR', { maximumSignificantDigits: 3 })
+
 /** Display only: never store the result back into a table. */
 export function formatMeasure(value: number | null, agg: KpiAgg): string {
   if (value == null || !Number.isFinite(value)) return '—'
+  if (value === 0) value = 0 // -0 would be written « -0 »
+  else if (agg !== 'count' && Math.abs(value) < 0.01) return SMALL_FORMAT.format(value)
   switch (agg) {
     case 'count':
       return COUNT_FORMAT.format(value)
@@ -204,12 +217,11 @@ export function kpiSkippedWarning(
     skipped(result.skippedCells, spec?.agg === 'ratio' ? spec.numerator : spec?.column)
   }
 
-  const blank = result.blankDenominatorRows ?? 0
-  if (blank > 0) {
-    const noun = blank === 1 ? 'ligne' : 'lignes'
-    const verb = blank === 1 ? 'exclue' : 'exclues'
-    parts.push(`${blank} ${noun} sans ${spec?.denominator ?? 'dénominateur'} ${verb} du ratio`)
+  const blank = (count: number, column: string) => {
+    if (count > 0) parts.push(`${count} ${count === 1 ? 'ligne' : 'lignes'} sans ${column} ${count === 1 ? 'exclue' : 'exclues'} du ratio`)
   }
+  blank(result.blankDenominatorRows ?? 0, spec?.denominator ?? 'dénominateur')
+  blank(result.blankNumeratorRows ?? 0, spec?.numerator ?? 'numérateur')
   const repeated = result.repeatedCells ?? 0
   if (repeated > 0) {
     parts.push(

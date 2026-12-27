@@ -9,7 +9,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { applyCsvToSource, markSourceAndGoldensStale } from '../board/compute.ts'
+import { applyCsvToSource, kpiRows } from '../board/compute.ts'
 import {
   droppedCsvFiles,
   loadedCsvFromFile,
@@ -72,7 +72,6 @@ import {
   exportGoldenCsv,
   exportKpiSummaryCsv,
   isChartKind,
-  kpiContributingRows,
   type ChartKind,
 } from '../engine/index.ts'
 import { PICKER_CHART_KINDS } from '../engine/charts.ts'
@@ -89,6 +88,7 @@ import {
   undoLast,
   undoableEntries,
 } from '../workspace/store.ts'
+import { flagChangedFiles } from '../workspace/fileWatch.ts'
 import { useWorkspace } from '../workspace/useWorkspace.ts'
 
 function kpiFormulaLabel(item: BoardItem): string {
@@ -99,7 +99,7 @@ function kpiFormulaLabel(item: BoardItem): string {
   }
   if (item.kpiAgg === 'sum') return `SUM(${item.kpiColumn ?? '…'})`
   if (item.kpiAgg === 'mean') return `AVG(${item.kpiColumn ?? '…'})`
-  if (item.kpiAgg === 'count') return 'COUNT(*)'
+  if (item.kpiAgg === 'count') return `COUNT(${item.kpiColumn ?? '…'})`
   return KPI_AGG_LABELS[item.kpiAgg ?? 'mean'] ?? 'KPI'
 }
 
@@ -156,20 +156,6 @@ function connectorLabel(from: BoardItem, to: BoardItem, items: BoardItem[], conn
   return to.chartKind === 'histogram' ? (to.chartValueColumn ?? '') : `Par ${to.chartCategoryColumn ?? '…'}`
 }
 
-function kpiRows(item: BoardItem, sheet: BoardItem | undefined): number[] {
-  if (!sheet?.cells || !item.kpiAgg || item.measure === '—') return []
-  return kpiContributingRows(
-    sheet.cells,
-    {
-      agg: item.kpiAgg,
-      column: item.kpiColumn,
-      numerator: item.kpiNumerator,
-      denominator: item.kpiDenominator,
-    },
-    sheet.joinFanout,
-  ).rowIndices
-}
-
 /** A saved column that left the sheet stays visible, marked as missing. */
 function ColumnSelect({
   label,
@@ -220,6 +206,11 @@ function GoldenStatus({ item }: { item: BoardItem }) {
       {report.duplicates > 0 && (
         <span title={`Lignes de « ${report.other} » qui avaient la même clé`}>
           {plural(report.duplicates, 'ligne à clé en double additionnée', 'lignes à clé en double additionnées')}
+        </span>
+      )}
+      {(report.ignored ?? 0) > 0 && (
+        <span className="is-warning" title={`Texte trouvé dans « ${report.other} » parmi les nombres à additionner`}>
+          {plural(report.ignored ?? 0, 'valeur non numérique ignorée', 'valeurs non numériques ignorées')}
         </span>
       )}
       <span data-testid="zero-loss">
@@ -443,7 +434,7 @@ export default function Board() {
   /** Returns the id of the new arrow, or of the one that already links these blocks. */
   const connect = useCallback(
     (fromId: string, toId: string): string => {
-      const refusal = connectorRefusal(connectorsRef.current, fromId, toId)
+      const refusal = connectorRefusal(itemsRef.current, connectorsRef.current, fromId, toId)
       if (refusal) {
         notify(refusal)
         return connectorsRef.current.find((c) => c.fromId === fromId && c.toId === toId)?.id ?? ''
@@ -464,7 +455,7 @@ export default function Board() {
       const fromId = from ?? arrow.fromId
       const toId = to ?? arrow.toId
       if (fromId === arrow.fromId && toId === arrow.toId) return
-      const refusal = connectorRefusal(connectorsRef.current, fromId, toId, id)
+      const refusal = connectorRefusal(itemsRef.current, connectorsRef.current, fromId, toId, id)
       if (refusal) {
         notify(refusal)
         return
@@ -560,34 +551,6 @@ export default function Board() {
     [applyCsv],
   )
 
-  const sourceWatchKey = items
-    .filter((it) => it.type === 'source' && it.filePath)
-    .map((it) => `${it.id}:${it.filePath}`)
-    .sort()
-    .join('|')
-
-  useEffect(() => {
-    const api = window.cutknot
-    if (!api) return
-    const watched = itemsRef.current.filter((item) => item.type === 'source' && item.filePath)
-    const stops: Array<() => void> = []
-    for (const item of watched) {
-      const sourceId = item.id
-      const filePath = item.filePath
-      if (!filePath) continue
-      stops.push(
-        api.watchFile(filePath, () => {
-          applyItems(markSourceAndGoldensStale(itemsRef.current, connectorsRef.current, sourceId))
-          pushLog('Fichier modifié')
-          notify(`« ${fileBaseName(filePath)} » a changé sur le disque`)
-        }),
-      )
-    }
-    return () => {
-      for (const stop of stops) stop()
-    }
-  }, [sourceWatchKey, pushLog, notify, applyItems])
-
   useEffect(() => {
     if (editingId && editRef.current) {
       editStartRef.current = editRef.current.textContent ?? ''
@@ -618,12 +581,10 @@ export default function Board() {
       const target = e.target as HTMLElement | null
       const tag = target?.tagName
       const typing =
-        editingId != null ||
-        target?.isContentEditable ||
-        tag === 'INPUT' ||
-        tag === 'TEXTAREA' ||
-        tag === 'SELECT'
-      if (e.code === 'Space' && !typing) {
+        editingId != null || target?.isContentEditable || tag === 'INPUT' || tag === 'TEXTAREA'
+      // A list keeps the focus once used: shortcuts still work, but Space opens it.
+      const inList = tag === 'SELECT'
+      if (e.code === 'Space' && !typing && !inList) {
         e.preventDefault()
         setSpaceDown(true)
         return
@@ -652,7 +613,7 @@ export default function Board() {
         setTool(toolHit as ToolName)
         return
       }
-      if (e.key === 'Delete' || e.key === 'Backspace') {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && !inList) {
         e.preventDefault()
         const ids = selectedRef.current
         if (!ids.length) return
@@ -1282,12 +1243,21 @@ export default function Board() {
     }
   }
 
-  const saveProject = () =>
+  const saveProject = (elsewhere = false) =>
     withFile(async () => {
       const { revision, projectPath } = getWorkspace()
-      const path = await saveTextFile(exportJson(zoomRef.current), {
-        filePath: projectPath,
-        defaultPath: 'projet.cutknot',
+      const contents = exportJson(zoomRef.current)
+      let path: string | null = null
+      if (projectPath && !elsewhere) {
+        try {
+          path = await saveTextFile(contents, { filePath: projectPath })
+        } catch (error) {
+          // USB stick gone, read-only file…: the work must still be able to go somewhere.
+          notify(`${error instanceof Error ? error.message : String(error)}. Choisissez un autre emplacement`, true)
+        }
+      }
+      path ??= await saveTextFile(contents, {
+        defaultPath: projectPath ?? 'projet.cutknot',
         filters: PROJECT_FILTERS,
       })
       if (!path) return
@@ -1309,6 +1279,7 @@ export default function Board() {
       setConnectorDraft(null)
       pushLog(`Ouvert « ${fileBaseName(opened.path)} »`)
       notify(`Ouvert « ${fileBaseName(opened.path)} »`)
+      await flagChangedFiles()
     })
 
   const exportCsv = () =>
@@ -1357,6 +1328,16 @@ export default function Board() {
         >
           Enregistrer
         </button>
+        {window.cutknot && (
+          <button
+            type="button"
+            className="header-ghost-btn"
+            data-testid="header-save-as"
+            onClick={() => void actionsRef.current.save(true)}
+          >
+            Enregistrer sous…
+          </button>
+        )}
         <button
           type="button"
           className="header-ghost-btn"
@@ -1935,18 +1916,19 @@ export default function Board() {
                             {item.error}
                           </div>
                         )}
-                        {item.stale && (
+                        {(item.stale || (item.type === 'source' && item.error)) && (
                           <button
                             type="button"
                             className="board-stale"
-                            data-testid="source-stale"
+                            data-testid={item.error ? 'source-retry' : 'source-stale'}
                             onPointerDown={(ev) => ev.stopPropagation()}
                             onClick={(ev) => {
                               ev.stopPropagation()
-                              if (item.type === 'source') void reloadSource(item.id)
+                              if (item.type !== 'source') return
+                              void (item.filePath ? reloadSource(item.id) : chooseCsv(item.id))
                             }}
                           >
-                            {item.type === 'source' ? 'fichier modifié' : 'obsolète'}
+                            {item.type !== 'source' ? 'obsolète' : item.error ? 'Réessayer' : 'fichier modifié'}
                           </button>
                         )}
                         {item.type === 'kpi' && (
@@ -2063,9 +2045,10 @@ export default function Board() {
                                 onChange={(ev) => {
                                   const v = ev.target.value
                                   if (!isChartKind(v)) return
-                                  patchItem('Type de graphe modifié', item.id, () => ({
+                                  const automatic = ['Graphe', `Graphe · ${CHART_KIND_LABELS[chartKind]}`]
+                                  patchItem('Type de graphe modifié', item.id, (it) => ({
                                     chartKind: v,
-                                    text: `Graphe · ${CHART_KIND_LABELS[v]}`,
+                                    text: automatic.includes(it.text) ? `Graphe · ${CHART_KIND_LABELS[v]}` : it.text,
                                   }))
                                 }}
                               >

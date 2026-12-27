@@ -1,6 +1,8 @@
 /** Minimal native .xlsx reader — first sheet → EngineTable (exact strings). */
 
 import { unzipSync } from 'fflate'
+import { numberToCell } from '../csv/numbers.ts'
+import { uniqueHeaders } from '../csv/parse.ts'
 import type { EngineTable } from './types.ts'
 
 function decodeUtf8(bytes: Uint8Array): string {
@@ -23,12 +25,13 @@ function attr(tag: string, name: string): string | null {
 function parseSharedStrings(xml: string): string[] {
   const out: string[] = []
   // <si>…</si> blocks; prefer <t>…</t> text nodes (including rich text runs).
-  const siRe = /<si\b[^>]*>([\s\S]*?)<\/si>/gi
+  // « <si/> » is an empty text: skipping it would shift every following one.
+  const siRe = /<si\b[^>]*\/>|<si\b[^>]*>([\s\S]*?)<\/si>/gi
   let m: RegExpExecArray | null
   while ((m = siRe.exec(xml))) {
     const body = m[1] ?? ''
     const texts: string[] = []
-    const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/gi
+    const tRe = /<t\b[^>]*\/>|<t\b[^>]*>([\s\S]*?)<\/t>/gi
     let tm: RegExpExecArray | null
     while ((tm = tRe.exec(body))) {
       texts.push(decodeXmlEntities(tm[1] ?? ''))
@@ -63,14 +66,16 @@ function parseSheet(xml: string, shared: string[]): EngineTable {
   const rows = new Map<number, Map<number, string>>()
   let maxCol = 0
   let maxRow = 0
+  let nextRow = 0
 
-  const rowRe = /<row\b([^>]*)>([\s\S]*?)<\/row>/gi
+  const rowRe = /<row\b([^>]*)\/>|<row\b([^>]*)>([\s\S]*?)<\/row>/gi
   let rm: RegExpExecArray | null
   while ((rm = rowRe.exec(xml))) {
-    const rowAttrs = rm[1] ?? ''
-    const rowBody = rm[2] ?? ''
+    const rowAttrs = rm[1] ?? rm[2] ?? ''
+    const rowBody = rm[3] ?? ''
     const rAttr = attr(`<row ${rowAttrs}>`, 'r')
-    const rowIndex = rAttr ? Number(rAttr) - 1 : maxRow
+    const rowIndex = rAttr ? Number(rAttr) - 1 : nextRow
+    nextRow = rowIndex + 1
     if (!rows.has(rowIndex)) rows.set(rowIndex, new Map())
     const cellMap = rows.get(rowIndex)!
 
@@ -100,6 +105,8 @@ function parseSheet(xml: string, shared: string[]): EngineTable {
       } else {
         const vm = cellBody.match(/<v\b[^>]*>([\s\S]*?)<\/v>/i)
         value = decodeXmlEntities(vm?.[1] ?? '')
+        // Excel stores 0,00000015 as « 1.5E-7 », which would be read as text.
+        if ((!t || t === 'n') && /^[+-]?[\d.]+e[+-]?\d+$/i.test(value)) value = numberToCell(Number(value))
       }
       cellMap.set(col, value)
       if (col > maxCol) maxCol = col
@@ -122,6 +129,7 @@ function parseSheet(xml: string, shared: string[]): EngineTable {
   while (table.length > 0 && table[table.length - 1]!.every((c) => c === '')) {
     table.pop()
   }
+  if (table[0]) table[0] = uniqueHeaders(table[0])
   return table
 }
 

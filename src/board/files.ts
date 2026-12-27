@@ -79,12 +79,7 @@ function pickFile(accept: string): Promise<File | null> {
 
 async function pickBrowserFile(accept: string): Promise<LoadedCsv | null> {
   const file = await pickFile(accept)
-  if (!file) return null
-  try {
-    return await loadedCsvFromFile(file)
-  } catch {
-    return { name: file.name, error: 'Fichier illisible' }
-  }
+  return file ? loadedCsvFromFile(file) : null
 }
 
 export async function pickCsvFile(): Promise<LoadedCsv | null> {
@@ -105,9 +100,13 @@ export async function pickCsvFile(): Promise<LoadedCsv | null> {
 }
 
 export async function loadedCsvFromFile(file: File): Promise<LoadedCsv> {
-  const buffer = await file.arrayBuffer()
-  const loaded = loadedFromBytes(file.name, new Uint8Array(buffer))
-  return { ...loaded, filePath: undefined }
+  try {
+    const loaded = loadedFromBytes(file.name, new Uint8Array(await file.arrayBuffer()))
+    return { ...loaded, filePath: undefined }
+  } catch {
+    // Locked by another program: the other files of the same import must still go through.
+    return { name: file.name, error: 'Fichier illisible' }
+  }
 }
 
 export function droppedCsvFiles(list: FileList | File[] | null | undefined): File[] {

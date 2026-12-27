@@ -205,6 +205,7 @@ function runIf(
     afterRows: after,
     affectedRows: result.affectedRows,
     fanout: result.fanout,
+    note: result.note,
     log: `${result.log} (${before} → ${after} lignes)`,
   }
 }

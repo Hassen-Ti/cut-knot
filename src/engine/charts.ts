@@ -7,7 +7,7 @@ import {
   overlapReason,
   type JoinFanout,
 } from '../csv/fanout.ts'
-import { numberToCell, numericColumnNames, parseNumber } from '../csv/numbers.ts'
+import { numberToCell, numericColumnNames, parseNumber, totalOf } from '../csv/numbers.ts'
 import type { EngineTable } from './types.ts'
 
 export const CHART_KINDS = [
@@ -104,9 +104,9 @@ function aggValues(nums: number[], agg: ChartAgg): number {
   if (nums.length === 0) return 0
   switch (agg) {
     case 'sum':
-      return nums.reduce((a, b) => a + b, 0)
+      return totalOf(nums)
     case 'avg':
-      return nums.reduce((a, b) => a + b, 0) / nums.length
+      return totalOf(nums) / nums.length
     case 'count':
       return nums.length
     default: {
@@ -277,7 +277,7 @@ function stackedSeries(
     name,
     values: catOrder.map((cat) => aggValues(buckets.get(cat)?.get(name) ?? [], agg)),
   }))
-  const values = catOrder.map((_, i) => series.reduce((sum, s) => sum + (s.values[i] ?? 0), 0))
+  const values = catOrder.map((_, i) => totalOf(series.map((s) => s.values[i] ?? 0)))
   return {
     kind: 'bar_stacked',
     labels: catOrder,
@@ -312,7 +312,7 @@ function scatterPoints(
     points.push({ x, y })
   }
   const values = points.map((p) => p.y)
-  const total = values.reduce((a, b) => a + b, 0)
+  const total = totalOf(values)
   return {
     kind: 'scatter',
     labels: points.map((_, i) => String(i + 1)),
@@ -549,8 +549,12 @@ export function computeChartSeries(
     const oneRowPerBar =
       new Set(cells.slice(1).map((row) => row[colIndex(headers, spec.categoryColumn)] ?? '')).size ===
       cells.length - 1
-    const simple = spec.kind === 'bar_vertical' || spec.kind === 'bar_horizontal' || spec.kind === 'line' || spec.kind === 'area'
-    if (!simple || !oneRowPerBar || cells.length - 1 > MAX_BARS) {
+    // Too many bars would be merged into « Autres »; a long line is only cut.
+    const drawable =
+      spec.kind === 'line' ||
+      spec.kind === 'area' ||
+      ((spec.kind === 'bar_vertical' || spec.kind === 'bar_horizontal') && cells.length - 1 <= MAX_BARS)
+    if (!drawable || !oneRowPerBar) {
       return empty(spec.kind, overlapReason(spec.valueColumn!))
     }
   }

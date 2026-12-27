@@ -43,9 +43,11 @@ describe('join fan-out — detection', () => {
     assert.equal(leftJoin([['ID'], ['Z'], ['Z']], right).fanout, undefined)
   })
 
-  it('does not treat a left column as copied when the right has the same header', () => {
+  it('keeps both columns apart when the right has the same header', () => {
     const same = leftJoin([['ID', 'Montant'], ['A', '1'], ['A', '2']], right)
-    assert.deepEqual(same.fanout, [{ key: 'ID', columns: ['CP'] }])
+    assert.deepEqual(same.cells[0], ['ID', 'Montant', 'Montant (2)', 'CP'])
+    assert.deepEqual(same.fanout, [{ key: 'ID', columns: ['Montant (2)', 'CP'] }])
+    assert.equal(computeKpi(same.cells, { agg: 'sum', column: 'Montant (2)' }, same.fanout).value, 100)
     assert.equal(computeKpi(same.cells, { agg: 'sum', column: 'Montant' }, same.fanout).value, 3)
   })
 

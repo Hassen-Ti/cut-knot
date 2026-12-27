@@ -1,7 +1,7 @@
 export { bytesFromBinaryString, decodeCsvBytes, decodeWindows1252, hasUtf8Bom } from './encoding.ts'
-export { lockedCellReason, onceCounter, type JoinFanout } from './fanout.ts'
-export { parseCsv, pickDelimiter, type CsvDelimiter } from './parse.ts'
-export { isNumericColumn, numberToCell, numericColumnNames, parseNumber } from './numbers.ts'
+export { isFanoutKey, lockedCellReason, onceCounter, type JoinFanout } from './fanout.ts'
+export { parseCsv, pickDelimiter, uniqueHeaders, type CsvDelimiter } from './parse.ts'
+export { isNumericColumn, numberToCell, numericColumnNames, parseNumber, Total, totalOf } from './numbers.ts'
 export {
   aggregateRightByKey,
   findJoinKey,

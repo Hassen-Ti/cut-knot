@@ -431,6 +431,38 @@ body {
   color: #92400e;
 }
 
+/* With the Arrow tool, the whole card is a target. */
+.board-canvas.tool-arrow :is(.board-kpi-measure, .board-kpi-picker, .board-chart-selector) {
+  pointer-events: none;
+}
+
+/* What happened to a sheet by itself, under the header of every screen */
+.app-notices:not(:empty) {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  max-height: 30%;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 8px 16px;
+  border-bottom: 1px solid #fcd34d;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.app-notices button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+
 /* Messages and empty Board */
 .board-message {
   position: absolute;

@@ -102,6 +102,21 @@ function trimTrailingEmpty(rows: string[][]): string[][] {
   return next
 }
 
+/**
+ * Columns are found by name: two « Montant » would both read the first one. The next ones
+ * become « Montant (2) »… Blank headers stay blank: they cannot be chosen anyway.
+ */
+export function uniqueHeaders(headers: string[], taken: string[] = []): string[] {
+  const used = new Set(taken)
+  return headers.map((header) => {
+    if (header.trim() === '') return header
+    let name = header
+    for (let n = 2; used.has(name); n += 1) name = `${header} (${n})`
+    used.add(name)
+    return name
+  })
+}
+
 /** First row = headers. Quoted fields, BOM, and `,` / `;` auto-detect. */
 export function parseCsv(text: string): string[][] {
   const body = text.startsWith('\uFEFF') ? text.slice(1) : text
@@ -113,5 +128,5 @@ export function parseCsv(text: string): string[][] {
   if (rows.length === 0 || rows[0] == null || rows[0].every((cell) => cell.trim() === '')) {
     throw new Error('CSV vide')
   }
-  return rows
+  return [uniqueHeaders(rows[0]), ...rows.slice(1)]
 }

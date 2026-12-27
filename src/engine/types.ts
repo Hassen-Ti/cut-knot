@@ -289,6 +289,8 @@ export type EngineForgeResponse = {
   kpi?: CreateKpiAction & { measure: string; skippedWarning?: string }
   /** Non-mutating SUM measure when no groupBy summary table was built. */
   measure?: string
+  /** What the user must know about the result, already part of `log`. */
+  note?: string
   /** Copied columns of the new `cells`; absent = same as before the tool ran. */
   fanout?: JoinFanout[]
 }

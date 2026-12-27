@@ -10,12 +10,13 @@ import {
   type ChartKind,
   type ChartSpec,
 } from '../engine/charts.ts'
+import { kpiContributingRows } from '../engine/provenance.ts'
 import {
   CHART_H,
   CHART_W,
   goldenChipLabel,
   goldenDims,
-  inboundSheet,
+  inboundSheets,
   inboundSourceArrows,
   sourceDims,
   type BoardItem,
@@ -30,7 +31,7 @@ function sourceHasData(source: BoardItem): boolean {
 const fingerprintCache = new WeakMap<string[][], string>()
 
 /** Hash of every cell (two 32-bit lanes) — no JSON.stringify of full 100k+ tables. */
-function cellsFingerprint(cells: string[][] | undefined): string {
+export function cellsFingerprint(cells: string[][] | undefined): string {
   if (!cells) return '∅'
   const cached = fingerprintCache.get(cells)
   if (cached !== undefined) return cached
@@ -57,17 +58,18 @@ function cellsFingerprint(cells: string[][] | undefined): string {
 
 const LOCK_KEY_PREFIX = 'v2|'
 
-/** Fingerprint of the Sources that feed a Golden — used to drop stale Forge locks. */
+/**
+ * Fingerprint of the Sources that feed a Golden — used to drop stale Forge locks. Cells only:
+ * a file that changed or became unreadable has not changed what the Golden was built from.
+ */
 export function goldenForgeLockKey(
   goldenId: string,
   items: BoardItem[],
   connectors: Connector[],
 ): string {
   const inbound = inboundSourceArrows(goldenId, items, connectors)
-  const parts = inbound.map(
-    (source) =>
-      `${source.id}:${cellsFingerprint(source.cells)}:${source.error ?? ''}:${source.stale ? 1 : 0}`,
-  )
+  // The constant end holds the place of two marks that saved keys used to carry.
+  const parts = inbound.map((source) => `${source.id}:${cellsFingerprint(source.cells)}::0`)
   return LOCK_KEY_PREFIX + parts.join('|')
 }
 
@@ -75,10 +77,18 @@ export function goldenForgeLockKey(
  * Projects saved before the full-content hash carry an older key format. Re-stamp them
  * on load: a Golden is only ever saved locked if its key matched its Sources. They also
  * predate `joinFanout`, so recover it from the same two Sources.
+ * Newer keys may still hold a doubled arrow or the marks of an unreadable file: drop those.
  */
 export function upgradeForgeLockKeys(items: BoardItem[], connectors: Connector[]): BoardItem[] {
   return items.map((item) => {
-    if (!item.forgeLocked || item.forgeLockKey?.startsWith(LOCK_KEY_PREFIX) !== false) return item
+    if (!item.forgeLocked || item.forgeLockKey === undefined) return item
+    if (item.forgeLockKey.startsWith(LOCK_KEY_PREFIX)) {
+      const parts = item.forgeLockKey
+        .slice(LOCK_KEY_PREFIX.length)
+        .split('|')
+        .map((part) => `${part.split(':').slice(0, 2).join(':')}::0`)
+      return { ...item, forgeLockKey: LOCK_KEY_PREFIX + [...new Set(parts)].join('|') }
+    }
     const [left, right, ...others] = inboundSourceArrows(item.id, items, connectors).filter(
       sourceHasData,
     )
@@ -127,6 +137,7 @@ export function applyCsvToSource(
     cells: payload.cells,
     joinFanout: undefined,
     filePath: payload.filePath,
+    fileKey: payload.filePath ? cellsFingerprint(payload.cells) : undefined,
     error: undefined,
     stale: false,
     w: dims.w,
@@ -152,6 +163,21 @@ export function markSourceAndGoldensStale(
   })
 }
 
+/** Rows (0-based, header excluded) behind the number a KPI shows. */
+export function kpiRows(kpi: BoardItem, sheet: BoardItem | undefined): number[] {
+  if (!sheet?.cells || !kpi.kpiAgg || kpi.measure === '—') return []
+  return kpiContributingRows(
+    sheet.cells,
+    {
+      agg: kpi.kpiAgg,
+      column: kpi.kpiColumn,
+      numerator: kpi.kpiNumerator,
+      denominator: kpi.kpiDenominator,
+    },
+    sheet.joinFanout,
+  ).rowIndices
+}
+
 export function recomputeBoard(items: BoardItem[], connectors: Connector[]): BoardItem[] {
   const goldens = items.map((item) => {
     if (item.type !== 'golden') return item
@@ -165,22 +191,17 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     const dimsApercu = goldenDims('apercu', item.text)
     const dims = item.view === 'apercu' ? dimsApercu : dimsChip
 
-    // Forge-materialized Golden: keep cells only while inbound Sources are unchanged.
-    if (item.forgeLocked && item.cells && item.cells.length > 0 && !watchedStale) {
-      const key = goldenForgeLockKey(item.id, items, connectors)
-      if (item.forgeLockKey === key) {
-        return {
-          ...item,
-          error: undefined,
-          stale: false,
-          w: dims.w,
-          h: dims.h,
-        }
+    // Forge-materialized Golden: keep cells while the inbound Sources' cells are unchanged. A
+    // file changed on disk or briefly unreadable (open in Excel) must not erase Forge work.
+    if (item.forgeLocked && item.cells && item.cells.length > 0) {
+      const outdated = watchedStale || Boolean(unreadable || waitingFor)
+      if (
+        unreadable ||
+        waitingFor ||
+        item.forgeLockKey === goldenForgeLockKey(item.id, items, connectors)
+      ) {
+        return { ...item, error: undefined, stale: outdated, w: dims.w, h: dims.h }
       }
-    }
-    // A Source that is briefly unreadable (file open in Excel) must not erase Forge work.
-    if (item.forgeLocked && item.cells && item.cells.length > 0 && (unreadable || waitingFor)) {
-      return { ...item, error: undefined, stale: true, w: dims.w, h: dims.h }
     }
 
     const blank: BoardItem = {
@@ -247,6 +268,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         other: right.text,
         key: key.leftKey === key.rightKey ? key.leftKey : `${key.leftKey} = ${key.rightKey}`,
         duplicates: aggregatedRightRows,
+        ignored: joined.ignoredValues,
         unmatched: joined.unmatchedLeftRows,
         unused: orphanRightRows,
       },
@@ -263,10 +285,14 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     return null
   }
 
+  const severalSheets = (sheets: BoardItem[]) =>
+    sheets.length > 1 ? `Relié à ${sheets.length} feuilles : seule « ${sheets[0]!.text} » est lue` : undefined
+
   const withKpis = goldens.map((item) => {
     if (item.type !== 'kpi') return item
     // Never keep the last number once its sheet is gone: it could not be traced any more.
-    const sheet = inboundSheet(item.id, goldens, connectors)
+    const sheets = inboundSheets(item.id, goldens, connectors)
+    const sheet = sheets[0]
     const problem = sheetProblem(sheet)
     if (!sheet || problem) return { ...item, measure: '—', kpiSkippedWarning: problem ?? undefined }
     const cells = sheet.cells
@@ -281,13 +307,15 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       kpiNumerator: spec.numerator ?? item.kpiNumerator,
       kpiDenominator: spec.denominator ?? item.kpiDenominator,
       kpiReady: true,
-      kpiSkippedWarning: kpiSkippedWarning(result, spec),
+      kpiSkippedWarning:
+        [severalSheets(sheets), kpiSkippedWarning(result, spec)].filter(Boolean).join(', ') || undefined,
     }
   })
 
   return withKpis.map((item) => {
     if (item.type !== 'chart') return item
-    const sheet = inboundSheet(item.id, withKpis, connectors)
+    const sheets = inboundSheets(item.id, withKpis, connectors)
+    const sheet = sheets[0]
     const kind: ChartKind =
       item.chartKind && isChartKind(String(item.chartKind))
         ? (item.chartKind as ChartKind)
@@ -331,7 +359,9 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       agg: 'sum',
       bins: 5,
     }
-    const chartSeries = computeChartSeries(sheet.cells, spec, sheet.joinFanout)
+    const series = computeChartSeries(sheet.cells, spec, sheet.joinFanout)
+    const note = [severalSheets(sheets), series.note].filter(Boolean).join(' · ') || undefined
+    const chartSeries = note === series.note ? series : { ...series, note }
     return {
       ...item,
       chartKind: kind,

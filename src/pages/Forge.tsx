@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { kpiRows } from '../board/compute.ts'
 import { pickCsvFile } from '../board/files.ts'
 import {
   EMPTY_SOURCE_LABEL,
+  inboundSheet,
   KPI_H,
   KPI_W,
   MAX_SOURCES,
@@ -12,7 +14,7 @@ import {
   type Connector,
 } from '../board/model.ts'
 import { Footer, FORGE_TOOLS, Shell3, Tools, WhatIveDone } from '../components/Shell'
-import { lockedCellReason, numericColumnNames, parseNumber } from '../csv/index.ts'
+import { isFanoutKey, lockedCellReason, numericColumnNames, parseNumber } from '../csv/index.ts'
 import { engineDispatch, type GroupByAgg } from '../engine/index.ts'
 import type { ForgeIfRequest, ForgeRequest } from '../engine/types.ts'
 import {
@@ -164,6 +166,7 @@ function ColumnSelect({
 export default function Forge() {
   const {
     items,
+    connectors,
     log,
     applyItems,
     applyConnectors,
@@ -171,7 +174,6 @@ export default function Forge() {
     pushLog,
     beginUndoable,
     undo,
-    provenanceRows,
     provenanceKpiId,
   } = useWorkspace()
   // Sheets without data stay listed: each one explains why it is empty.
@@ -304,11 +306,13 @@ export default function Forge() {
     if (!table || !tableCells || !row || column === undefined) return
     const before = row[typed.c] ?? ''
     const text = typed.text.trim()
-    if (text === before.trim()) return
+    // Untouched, or really the same: removing a space is a change.
+    if (typed.text === before || text === before) return
     const reason = lockedCellReason(tableCells, typed.r, column, table.joinFanout)
     if (reason) {
-      const other = table.joinReport?.other
-      setCellError(other ? `${reason} (${other})` : reason)
+      // The key belongs to the main table, the copied values to the other one.
+      const file = isFanoutKey(column, table.joinFanout) ? table.joinReport?.main : table.joinReport?.other
+      setCellError(file ? `${reason} (${file})` : reason)
       return
     }
     beginUndoable(`${cellRef(typed.r, typed.c)} : « ${before} » → « ${text} »`)
@@ -382,7 +386,8 @@ export default function Forge() {
       if (result.measure) {
         setStatusMsg(result.log)
       } else if (forge.tool === 'IF') {
-        setStatusMsg(`Colonne « ${forge.targetColumn} » remplie (${result.afterRows} lignes)`)
+        const done = `Colonne « ${forge.targetColumn} » remplie (${result.afterRows} lignes)`
+        setStatusMsg(result.note ? `${done} · ${result.note}` : done)
       } else {
         setStatusMsg(`${TOOL_LABELS[result.tool]} : ${result.beforeRows} → ${result.afterRows} lignes`)
       }
@@ -686,7 +691,12 @@ export default function Forge() {
     state: entry.state,
   }))
   const dayLabel = nowHHMM()
-  const highlightRows = provenanceKpiId ? new Set(provenanceRows) : null
+  // Worked out from the table on screen: saved positions would be wrong after a sort.
+  const highlightRows = useMemo(() => {
+    const kpi = items.find((it) => it.id === provenanceKpiId)
+    const sheet = kpi && inboundSheet(kpi.id, items, connectors)
+    return kpi && sheet && sheet.id === activeIdResolved ? new Set(kpiRows(kpi, sheet)) : null
+  }, [items, connectors, provenanceKpiId, activeIdResolved])
   const statusText = [cellError, statusMsg].filter(Boolean).join(' · ')
 
   return (

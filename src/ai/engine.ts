@@ -27,6 +27,8 @@ export type EngineResult = {
   /** Set when the action changed which columns are copies; absent = same as before. */
   fanout?: JoinFanout[]
   fanoutLog?: string
+  /** What the user must know about the result, already part of `log`. */
+  note?: string
   /** Set when nothing was done; `cells` is then the untouched input. */
   error?: string
 }
@@ -285,6 +287,8 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
       if (targetIdx < 0) targetIdx = outHeaders.length - 1
 
       let changed = 0
+      let notCompared = 0
+      const ordered = action.condition.operator !== '=' && action.condition.operator !== '!='
       const out: string[][] = [outHeaders]
       for (const row of cells.slice(1)) {
         const match = matchesCondition(
@@ -292,6 +296,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
           action.condition.operator,
           action.condition.value,
         )
+        if (ordered && parseNumber(row[condIdx] ?? '') === null) notCompared++
         const value = String(match ? action.thenValue : action.elseValue)
         const next = outHeaders.map((_, i) => {
           if (i === targetIdx) return value
@@ -300,11 +305,18 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
         if ((row[targetIdx] ?? '') !== value) changed++
         out.push(next)
       }
+      const note =
+        notCompared === 0
+          ? undefined
+          : notCompared === 1
+            ? '1 cellule vide ou non numérique mise dans « sinon »'
+            : `${notCompared} cellules vides ou non numériques mises dans « sinon »`
       return {
         cells: out,
         affectedRows: changed,
+        note,
         fanout: withoutFanoutColumn(ctx.fanout, action.targetColumn),
-        log: `IF ${action.condition.column} ${action.condition.operator} ${action.condition.value} → ${action.targetColumn}: ${changed} cells set`,
+        log: `IF ${action.condition.column} ${action.condition.operator} ${action.condition.value} → ${action.targetColumn}: ${changed} cells set${note ? `, ${note}` : ''}`,
       }
     }
 

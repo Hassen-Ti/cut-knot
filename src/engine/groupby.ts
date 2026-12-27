@@ -7,7 +7,7 @@ import {
   overlapReason,
   type JoinFanout,
 } from '../csv/fanout.ts'
-import { numberToCell, parseNumber } from '../csv/numbers.ts'
+import { numberToCell, parseNumber, Total } from '../csv/numbers.ts'
 import type { EngineTable } from './types.ts'
 
 export const GROUP_BY_AGGS = ['sum', 'avg', 'count'] as const
@@ -82,12 +82,12 @@ export function executeGroupBy(
   }
 
   const order: string[] = []
-  const sums = new Map<string, number>()
+  const sums = new Map<string, Total>()
   const counts = new Map<string, number>()
   // A joined row counts once per group; the grand total counts it once overall.
   const once = onceCounter(headers, spec.valueColumn, fanout)
   const onceOverall = onceCounter(headers, spec.valueColumn, fanout)
-  let totalSum = 0
+  const totalSum = new Total()
   let totalCount = 0
   let countedInGroups = 0
   let skipped = 0
@@ -97,7 +97,7 @@ export function executeGroupBy(
   for (const row of cells.slice(1)) {
     const key = String(row[cIdx] ?? '')
     if (!sums.has(key)) {
-      sums.set(key, 0)
+      sums.set(key, new Total())
       counts.set(key, 0)
       order.push(key)
     }
@@ -114,7 +114,7 @@ export function executeGroupBy(
       continue
     }
     if (onceOverall(row)) {
-      totalSum += n
+      totalSum.add(n)
       totalCount += 1
     }
     if (!once(row, key)) {
@@ -122,7 +122,7 @@ export function executeGroupBy(
       continue
     }
     countedInGroups += 1
-    sums.set(key, (sums.get(key) ?? 0) + n)
+    sums.get(key)!.add(n)
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
 
@@ -134,10 +134,10 @@ export function executeGroupBy(
     let value = 0
     switch (spec.agg) {
       case 'sum':
-        value = sums.get(key) ?? 0
+        value = sums.get(key)!.value
         break
       case 'avg':
-        value = count > 0 ? (sums.get(key) ?? 0) / count : 0
+        value = count > 0 ? sums.get(key)!.value / count : 0
         break
       case 'count':
         value = count
@@ -153,8 +153,8 @@ export function executeGroupBy(
   }
 
   let total = before
-  if (spec.agg === 'sum') total = totalSum
-  if (spec.agg === 'avg') total = totalCount > 0 ? totalSum / totalCount : 0
+  if (spec.agg === 'sum') total = totalSum.value
+  if (spec.agg === 'avg') total = totalCount > 0 ? totalSum.value / totalCount : 0
   const overlap = countedInGroups > totalCount
   const after = out.length - 1
   const skipNote =

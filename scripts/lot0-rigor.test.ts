@@ -1,12 +1,23 @@
 /** Numbers must be right or absent with a reason. Expected values are worked out by hand. */
 
 import assert from 'node:assert/strict'
+import { strToU8, zipSync } from 'fflate'
 import { describe, it } from 'node:test'
-import { recomputeBoard } from '../src/board/compute.ts'
+import { applyCsvToSource, recomputeBoard } from '../src/board/compute.ts'
 import { connectorRefusal, type BoardItem, type Connector } from '../src/board/model.ts'
-import { computeKpi, leftJoin, lockedCellReason, numberToCell, parseNumber } from '../src/csv/index.ts'
+import {
+  computeKpi,
+  formatMeasure,
+  kpiSkippedWarning,
+  leftJoin,
+  lockedCellReason,
+  numberToCell,
+  parseCsv,
+  parseNumber,
+} from '../src/csv/index.ts'
 import { computeChartSeries, defaultChartColumns } from '../src/engine/charts.ts'
 import { engineDispatch, kpiContributingRows } from '../src/engine/index.ts'
+import { parseXlsxBytes } from '../src/engine/xlsx.ts'
 import type { ChartKind } from '../src/engine/charts.ts'
 import type { EngineRequest } from '../src/engine/index.ts'
 import {
@@ -16,9 +27,12 @@ import {
   applyWorkspaceItems,
   beginUndoable,
   getWorkspace,
+  exportProjectJson,
   hasUnsavedWork,
   importProjectJson,
+  liveNotices,
   markProjectSaved,
+  markSourceFileChanged,
   pushWorkspaceLog,
   resetWorkspace,
   undoLast,
@@ -209,7 +223,8 @@ describe('join report', () => {
   it('is carried by the Golden', () => {
     const at = board(source('s1', 'tours.csv', tours), source('s2', 'couts.csv', costs))
     assert.deepEqual(at('g').joinReport, {
-      main: 'tours.csv', other: 'couts.csv', key: 'ID', duplicates: 0, unmatched: 0, unused: 0,
+      main: 'tours.csv', other: 'couts.csv', key: 'ID', duplicates: 0,
+      ignored: 0, unmatched: 0, unused: 0,
     })
     assert.equal(at('k').measure, '150')
   })
@@ -265,10 +280,18 @@ describe('Board — a Golden is complete or in error', () => {
   })
 
   it('refuses a second identical arrow, and ignores one saved by an old project', () => {
-    assert.match(connectorRefusal(wired, 's1', 'g') ?? '', /déjà reliés/)
-    assert.equal(connectorRefusal(wired, 's1', 'g', 's1-g'), null)
-    assert.match(connectorRefusal(wired, 'g', 'g') ?? '', /différents/)
-    assert.equal(connectorRefusal(wired, 's1', 'k'), null)
+    const items = [source('s1', 'a'), source('s2', 'b'), golden, kpi, chart]
+    const refusal = (from: string, to: string, arrows = wired, except?: string) =>
+      connectorRefusal(items, arrows, from, to, except)
+    assert.match(refusal('s1', 'g') ?? '', /déjà reliés/)
+    assert.equal(refusal('s1', 'g', wired, 's1-g'), null)
+    assert.match(refusal('g', 'g') ?? '', /différents/)
+    // One sheet per KPI or chart, and only Sources into a Golden.
+    assert.equal(refusal('s1', 'k', []), null)
+    assert.match(refusal('s1', 'k') ?? '', /Un KPI ne lit qu'une seule feuille/)
+    assert.match(refusal('s1', 'c') ?? '', /Un graphe ne lit qu'une seule feuille/)
+    assert.equal(refusal('s1', 'k', wired, 'g-k'), null)
+    assert.match(refusal('k', 'g') ?? '', /qu'à partir de Sources/)
     const at = board(s1, source('s2', 'couts.csv', costs), [{ ...wired[0]!, id: 'twice' }, ...wired])
     assert.equal(at('k').measure, '150')
   })
@@ -390,6 +413,232 @@ describe('undo and unsaved work', () => {
       assert.throws(() => importProjectJson(bad))
       assert.equal(value('s1'), '1')
     }
+    resetWorkspace()
+  })
+})
+
+describe('reading numbers and columns', () => {
+  it('a cell holding several values is not a number', () => {
+    for (const text of ['10\n20', '10\t20', '12€50', '5 % 10 %']) assert.equal(parseNumber(text), null)
+    for (const [text, n] of [['1 2 3', 123], ['12 €\n', 12], ['€ 10', 10], ['-5 %', -5]] as const) {
+      assert.equal(parseNumber(text), n)
+    }
+  })
+
+  it('columns with the same name stay apart', () => {
+    assert.deepEqual(parseCsv('ID;V;V;;\nA;1;20;x;y')[0], ['ID', 'V', 'V (2)', '', ''])
+    const cells = parseCsv('V;V\n1;20\n2;30')
+    assert.equal(computeKpi(cells, { agg: 'sum', column: 'V (2)' }).value, 50)
+    const { cells: out } = leftJoin([['ID', 'Date'], ['A', 'mars']], [['ID', 'Date', 'Date'], ['A', 'avril', 'mai']])
+    assert.deepEqual(out, [['ID', 'Date', 'Date (2)', 'Date (3)'], ['A', 'mars', 'avril', 'mai']])
+  })
+
+  it('blank headers are never a join key', () => {
+    assert.equal(leftJoin([['', 'A'], ['x', '1']], [['', 'B'], ['x', '2']]).key, null)
+  })
+
+  it('xlsx: scientific notation, empty shared strings and empty rows', () => {
+    const sheet = (rows: string, shared = '') =>
+      parseXlsxBytes(
+        zipSync({
+          'xl/worksheets/sheet1.xml': strToU8(`<worksheet><sheetData>${rows}</sheetData></worksheet>`),
+          'xl/sharedStrings.xml': strToU8(`<sst>${shared}</sst>`),
+        }),
+      )
+    const text = (ref: string, i: number) => `<c r="${ref}" t="s"><v>${i}</v></c>`
+    assert.deepEqual(
+      sheet(
+        `<row r="1">${text('A1', 0)}${text('B1', 2)}</row><row r="2"/><row r="3"><c r="A3"><v>1.5E-7</v></c><c r="B3"><v>2E+3</v></c></row>`,
+        '<si><t>V</t></si><si/><si><t>V</t></si>',
+      ),
+      [['V', 'V (2)'], ['', ''], ['0,00000015', '2000']],
+    )
+    // Rows and cells may come without their position.
+    assert.deepEqual(sheet('<row><c><v>1</v></c></row><row><c><v>2</v></c></row>'), [['1'], ['2']])
+  })
+})
+
+describe('totals', () => {
+  const amounts = (...values: string[]) => [['V', 'Z'], ...values.map((v) => [v, 'a'])]
+  const total = (...values: string[]) => computeKpi(amounts(...values), { agg: 'sum', column: 'V' }).value
+
+  it('an exact zero is zero, and small real differences are kept', () => {
+    assert.equal(total('0,1', '0,2', '-0,3'), 0)
+    assert.equal(total('1000000000000', '-1000000000000', '0,5'), 0.5)
+    assert.equal(total('0,000001', '-0,000002'), -0.000001)
+    const cells = [['A', 'B'], ['1', '0,1'], ['1', '0,2'], ['1', '-0,3']]
+    assert.match(computeKpi(cells, { agg: 'ratio', numerator: 'A', denominator: 'B' }).reason ?? '', /nul/)
+    const g = engineDispatch({ op: 'group_by', cells: amounts('0,1', '0,2', '-0,3'), categoryColumn: 'Z', valueColumn: 'V', agg: 'sum' })
+    assert.equal(g.ok && g.op === 'group_by' && g.cells[1]![1], '0')
+    assert.deepEqual(
+      computeChartSeries(amounts('0,1', '0,2', '-0,3'), { kind: 'donut', categoryColumn: 'Z', valueColumn: 'V' }).values,
+      [0],
+    )
+  })
+
+  it('small measures are not shown as 0', () => {
+    assert.equal(formatMeasure(0.004, 'sum'), '0,004')
+    assert.equal(formatMeasure(-0.0012345, 'ratio'), '-0,00123')
+    assert.equal(formatMeasure(-0, 'sum'), '0')
+    assert.equal(formatMeasure(0, 'ratio'), '0,00')
+    assert.equal(formatMeasure(0.0149, 'mean'), '0,01')
+  })
+
+  it('a ratio says which rows it left out, on both sides', () => {
+    const cells = [['E', 'Km'], ['10', '5'], ['', '100'], ['7', ''], ['', '']]
+    const spec = { agg: 'ratio', numerator: 'E', denominator: 'Km' } as const
+    const result = computeKpi(cells, spec)
+    assert.equal(result.value, 2)
+    assert.equal(kpiSkippedWarning(result, spec), '1 ligne sans Km exclue du ratio, 1 ligne sans E exclue du ratio')
+  })
+
+  it('a join never drops an amount in silence', () => {
+    const left = [['ID'], ['A']]
+    // Mostly text: both amounts stay visible.
+    assert.equal(leftJoin(left, [['ID', 'M'], ['A', '10'], ['A', '10'], ['A', 'x'], ['A', 'x']]).cells[1]![1], '10 | 10 | x')
+    // Mostly numbers: they are added, and the text is counted.
+    const many = [['ID', 'M'], ['A', 'n/a'], ...Array.from({ length: 9 }, () => ['A', '1'])]
+    const sum = leftJoin(left, many)
+    assert.equal(sum.cells[1]![1], '9')
+    assert.equal(sum.ignoredValues, 1)
+  })
+
+  it('blank keys are not duplicates', () => {
+    assert.equal(leftJoin([['ID'], ['A']], [['ID', 'M'], ['', '1'], ['', '2'], ['A', '3']]).aggregatedRightRows, 0)
+  })
+
+  it('IF reports the cells it could not compare', () => {
+    const run = (operator: '>=' | '=') =>
+      engineDispatch({
+        op: 'forge',
+        cells: [['Km'], ['10'], ['n/a'], [''], ['1 200,5']],
+        forge: { tool: 'IF', condition: { column: 'Km', operator, value: 100 }, thenValue: 'oui', elseValue: 'non', targetColumn: 'R' },
+      })
+    const result = run('>=')
+    assert.ok(result.ok && result.op === 'forge')
+    assert.deepEqual(result.cells.slice(1).map((r) => r[1]), ['non', 'non', 'non', 'oui'])
+    assert.match(result.note ?? '', /^2 cellules vides ou non numériques/)
+    const equal = run('=')
+    assert.equal(equal.ok && equal.op === 'forge' && equal.note, undefined)
+  })
+
+  it('subtotals that overlap can be drawn as a long line, not merged as bars', () => {
+    const cells = [['Z', 'S'], ...Array.from({ length: 80 }, (_, i) => [`z${i}`, '1'])]
+    const fanout = [{ key: 'Z', columns: ['S'], overlap: true as const }]
+    const draw = (kind: ChartKind) =>
+      computeChartSeries(cells, { kind, categoryColumn: 'Z', valueColumn: 'S' }, fanout).labels.length
+    assert.equal(draw('line'), 80)
+    assert.equal(draw('bar_vertical'), 0)
+  })
+})
+
+describe('Forge work and files that change', () => {
+  const file = (amount: string) => [['ID', 'Montant'], ['A', amount], ['B', '20']]
+  const forged = file('1000')
+  const get = (id: string) => getWorkspace().items.find((i) => i.id === id)!
+  const wires = [arrow('s1', 'g'), arrow('g', 'k')]
+  const setup = () => {
+    resetWorkspace()
+    applyWorkspaceItems([
+      applyCsvToSource(source('s1', ''), { name: 'a.csv', filePath: 'C:/a.csv', cells: file('10') }),
+      source('s2', 'b.csv', [['ID', 'Zone'], ['A', 'Nord']]),
+      golden,
+      kpi,
+    ])
+    applyWorkspaceConnectors(wires)
+    beginUndoable('Forge')
+    applyEngineCells('g', forged)
+    assert.equal(get('k').measure, '1\u202f020')
+  }
+  const reload = (cells: string[][]) =>
+    applyWorkspaceItems(
+      getWorkspace().items.map((i) =>
+        i.id === 's1' ? applyCsvToSource(i, { name: 'a.csv', filePath: 'C:/a.csv', cells }) : i,
+      ),
+    )
+  const texts = () => liveNotices().map((n) => n.text)
+
+  it('a file changed on disk marks the sheets, and keeps the Forge work', () => {
+    setup()
+    const { revision } = getWorkspace()
+    markSourceFileChanged('s1', 'C:/a.csv')
+    assert.deepEqual([get('s1').stale, get('g').stale], [true, true])
+    assert.deepEqual(get('g').cells, forged)
+    assert.match(texts().join(), /« a.csv » a changé sur le disque/)
+    assert.equal(getWorkspace().revision, revision, 'nothing new to save')
+    // Editing goes on, and the marks stay.
+    applyEngineCells('g', file('2000'))
+    assert.deepEqual(get('g').cells, file('2000'))
+    assert.equal(get('g').stale, true)
+    applyEngineCells('s1', file('10'))
+    assert.equal(get('s1').stale, true)
+    // Same content read again: nothing was lost, nothing left to say.
+    reload(file('10'))
+    assert.deepEqual(get('g').cells, file('2000'))
+    assert.equal(get('g').stale, false)
+    assert.deepEqual(texts(), [])
+  })
+
+  it('undoing never hides that the file changed', () => {
+    setup()
+    markSourceFileChanged('s1', 'C:/a.csv')
+    beginUndoable('Import')
+    reload(file('500'))
+    assert.equal(get('s1').stale, false)
+    undoLast()
+    assert.deepEqual(get('g').cells, forged)
+    undoLast()
+    assert.deepEqual(get('s1').cells, file('10'))
+    assert.deepEqual([get('s1').stale, get('g').stale], [true, true])
+  })
+
+  it('edits made while a file is unreadable survive', () => {
+    setup()
+    applyWorkspaceItems(getWorkspace().items.map((i) => (i.id === 's1' ? { ...i, error: 'Fichier illisible' } : i)))
+    applyEngineCells('g', file('3000'))
+    assert.deepEqual([get('g').cells, get('g').stale], [file('3000'), true])
+    reload(file('10'))
+    assert.deepEqual([get('g').cells, get('g').stale], [file('3000'), false])
+  })
+
+  it('replaced Forge work is announced until it is back', () => {
+    const lost: [string, () => void][] = [
+      ['new content', () => reload(file('500'))],
+      ['another Source', () => applyWorkspaceConnectors([...wires, arrow('s2', 'g')])],
+      ['arrow removed', () => applyWorkspaceConnectors([arrow('g', 'k')])],
+      ['Source edited', () => applyEngineCells('s1', file('11'))],
+    ]
+    for (const [name, change] of lost) {
+      setup()
+      beginUndoable(name)
+      change()
+      assert.match(texts().join(), /dans Forge sur « g » ont été remplacées \(Ctrl\+Z/, name)
+      undoLast()
+      assert.deepEqual(get('g').cells, forged, name)
+      assert.deepEqual(texts(), [], name)
+    }
+  })
+
+  it('saved Forge work survives a doubled arrow and old marks in its key', () => {
+    setup()
+    const project = JSON.parse(exportProjectJson())
+    const g = project.items.find((i: BoardItem) => i.id === 'g')
+    const part = g.forgeLockKey.slice(3)
+    for (const key of [`v2|${part}|${part}`, `v2|${part.replace('::0', ':Fichier illisible:1')}`]) {
+      g.forgeLockKey = key
+      importProjectJson(JSON.stringify(project))
+      assert.deepEqual(get('g').cells, forged)
+    }
+    g.forgeLockKey = 'v2|s1:other::0'
+    importProjectJson(JSON.stringify(project))
+    assert.match(texts().join(), /remplacées à l'ouverture/)
+  })
+
+  it('an old KPI wired to a Source then a Golden keeps reading the Golden, and says so', () => {
+    setup()
+    applyWorkspaceConnectors([arrow('s1', 'g'), arrow('s1', 'k'), arrow('g', 'k')])
+    assert.equal(get('k').measure, '1\u202f020')
+    assert.match(get('k').kpiSkippedWarning ?? '', /2 feuilles : seule « g » est lue/)
     resetWorkspace()
   })
 })
