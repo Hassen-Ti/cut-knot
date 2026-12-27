@@ -406,12 +406,10 @@ async function runForgeHarness(win: BrowserWindow) {
         tool: 'Filter',
         predicates: [{ column: 'Zone', contains: 'Nord' }],
       })
-      const logs = (api.getLog ? api.getLog() : []).map((e) => e.a)
-      return { ran, logs, tables: forge.listTables() }
+      return { ran, tables: forge.listTables() }
     })()
   `)) as {
     ran: { beforeRows: number; afterRows: number; log: string }
-    logs: string[]
     tables: Array<{ id: string; rowCount: number }>
   }
 
@@ -455,8 +453,8 @@ async function runForgeHarness(win: BrowserWindow) {
   if (after.kpi === seeded.beforeKpi) {
     throw new Error(`Forge Filter should change KPI from ${seeded.beforeKpi}, still ${after.kpi}`)
   }
-  if (!after.logged && !forgeResult.logs.some((l) => l.includes('Filtered'))) {
-    throw new Error(`Forge Filter missing What I've done log: ${JSON.stringify(forgeResult.logs)}`)
+  if (!after.logged) {
+    throw new Error(`Forge Filter missing What I've done log, expected: ${forgeResult.ran.log}`)
   }
 
   const smokeOut = process.env.CUT_KNOT_SMOKE_OUT
