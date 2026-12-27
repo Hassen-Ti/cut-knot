@@ -10,7 +10,7 @@
     "dev:web": "vite",
     "build": "tsc -b && vite build",
     "build:electron": "node scripts/build-electron.mjs",
-    "dist:win": "tsc -b && ELECTRON=1 vite build && npm run build:electron && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win zip --x64 --publish never",
+    "dist:win": "tsc -b && vite build --base=./ && npm run build:electron && electron-builder --win zip --x64 --publish never",
     "test": "npm run test:unit && npm run test:e2e",
     "test:all": "npm run test:unit && npm run test:quality && npm run test:stress && npm run test:e2e",
     "test:unit": "node --experimental-strip-types --test scripts/csv-unit.test.ts scripts/ai-engine.test.ts scripts/engine-conformance.test.ts scripts/quality-metrics.test.ts scripts/engine-math-rigor.test.ts scripts/join-fanout.test.ts scripts/lot0-rigor.test.ts",
@@ -22,10 +22,12 @@
     "test:e2e:ui": "node scripts/e2e-ui.mjs",
     "test:e2e:stress": "node scripts/e2e-stress-300k.mjs",
     "test:electron": "npm run test:unit && npm run build:electron && vite build --base=./ && node scripts/electron-smoke.mjs",
+    "trial:duckdb": "node scripts/duckdb-trial.mjs",
     "lint": "oxlint",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@duckdb/node-api": "2.0.1-r.2",
     "fflate": "^0.8.2",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
@@ -38,7 +40,7 @@
     "@types/react-dom": "^19.2.7",
     "@vitejs/plugin-react": "^6.1.1",
     "concurrently": "^9.2.1",
-    "electron": "^38.4.0",
+    "electron": "^45.8.2",
     "electron-builder": "^26.0.12",
     "esbuild": "^0.28.0",
     "oxlint": "^1.81.0",
@@ -58,7 +60,12 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*.cjs",
-      "!**/node_modules/**"
+      "!**/node_modules/**",
+      "node_modules/@duckdb/node-bindings/**",
+      "node_modules/@duckdb/node-bindings-win32-x64/**"
+    ],
+    "asarUnpack": [
+      "node_modules/@duckdb/node-bindings-win32-x64/**"
     ],
     "extraMetadata": {
       "main": "dist-electron/main.cjs"

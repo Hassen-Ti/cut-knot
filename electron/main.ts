@@ -283,8 +283,8 @@ async function createWindow() {
     win.webContents.on('did-fail-load', (_event, code, desc, url) => {
       console.error('did-fail-load', code, desc, url)
     })
-    win.webContents.on('console-message', (_event, _level, message) => {
-      console.log('renderer:', message)
+    win.webContents.on('console-message', (event) => {
+      console.log('renderer:', event.message)
     })
   }
 
