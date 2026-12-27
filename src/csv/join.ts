@@ -45,6 +45,8 @@ export type LeftJoinResult = {
   aggregatedRightRows: number
   /** Text found among the numbers added together, so left out of their sum. */
   ignoredValues: number
+  /** Numbers taken for codes, so written once although several rows held them. */
+  mergedCodes: number
   /** Right-side rows that had no match in the left table. */
   orphanRightRows: number
   /** Left rows (blank keys included) that found nothing on the right. */
@@ -55,25 +57,34 @@ export type LeftJoinResult = {
   fanout?: JoinFanout[]
 }
 
-/** « 2A », « REF12 »: a column holding one is made of codes, even where a code looks like a number. */
-const CODE_RE = /\p{L}\d|\d\p{Lu}/u
+/**
+ * « 2A », « REF-12 », « 75 bis »: a column holding one is made of codes, even where a code looks
+ * like a number. Strict on purpose: « 1200EUR », « 100K » or « lot 3 » are found among amounts.
+ */
+const CODE_RE =
+  /^\s*(?:(?!(?:EUR|USD|GBP|CHF)[^\p{L}])\S*\p{L}[-_./]?\d\S*|\d{1,6}-?[A-F]|\d{1,6} ?(?:bis|ter))\s*$/iu
 
 /**
  * Repeated text and codes are written once. Repeated numbers are all kept: 10 and 10 are two
  * amounts.
  */
-function mergeNonNumeric(values: string[], codes: boolean): string {
+function mergeNonNumeric(values: string[], codes: boolean): { cell: string; merged: number } {
+  let merged = 0
   const distinct: string[] = []
   const seen = new Set<string>()
   for (const raw of values) {
     const trimmed = raw.trim()
     if (trimmed === '') continue
-    if (seen.has(trimmed) && (codes || parseNumber(trimmed) === null)) continue
+    if (seen.has(trimmed)) {
+      const number = parseNumber(trimmed) !== null
+      if (number && codes) merged += 1
+      if (!number || codes) continue
+    }
     seen.add(trimmed)
     distinct.push(raw)
   }
-  if (distinct.length <= 1) return distinct[0] ?? ''
-  return distinct.map((value) => value.trim()).join(' | ')
+  if (distinct.length <= 1) return { cell: distinct[0] ?? '', merged }
+  return { cell: distinct.map((value) => value.trim()).join(' | '), merged }
 }
 
 function mergeNumeric(values: string[]): { cell: string; ignored: number } {
@@ -98,9 +109,10 @@ export function aggregateRightByKey(right: string[][], keyIdx: number): {
   rows: string[][]
   aggregatedRightRows: number
   ignoredValues: number
+  mergedCodes: number
 } {
   const headers = right[0] ?? []
-  if (headers.length === 0) return { rows: right, aggregatedRightRows: 0, ignoredValues: 0 }
+  if (headers.length === 0) return { rows: right, aggregatedRightRows: 0, ignoredValues: 0, mergedCodes: 0 }
 
   const numeric = headers.map((_, index) => index !== keyIdx && isNumericColumn(right, index))
   const codes = headers.map(
@@ -123,6 +135,7 @@ export function aggregateRightByKey(right: string[][], keyIdx: number): {
 
   let aggregatedRightRows = 0
   let ignoredValues = 0
+  let mergedCodes = 0
   const rows: string[][] = [headers]
   for (const key of order) {
     // Blank keys never join: nothing to add together.
@@ -137,14 +150,18 @@ export function aggregateRightByKey(right: string[][], keyIdx: number): {
       headers.map((_, index) => {
         if (index === keyIdx) return group[0]?.[index] ?? key
         const values = group.map((row) => row[index] ?? '')
-        if (!numeric[index]) return mergeNonNumeric(values, codes[index]!)
-        const merged = mergeNumeric(values)
-        ignoredValues += merged.ignored
-        return merged.cell
+        if (!numeric[index]) {
+          const text = mergeNonNumeric(values, codes[index]!)
+          mergedCodes += text.merged
+          return text.cell
+        }
+        const sum = mergeNumeric(values)
+        ignoredValues += sum.ignored
+        return sum.cell
       }),
     )
   }
-  return { rows, aggregatedRightRows, ignoredValues }
+  return { rows, aggregatedRightRows, ignoredValues, mergedCodes }
 }
 
 export function joinAggregateLog(sourceName: string, aggregatedRightRows: number): string | undefined {
@@ -185,6 +202,7 @@ export function leftJoin(
     key: null,
     aggregatedRightRows: 0,
     ignoredValues: 0,
+    mergedCodes: 0,
     orphanRightRows: 0,
     unmatchedLeftRows: 0,
     repeatedLeftRows: 0,
@@ -202,7 +220,7 @@ export function leftJoin(
     return unjoined
   }
 
-  const { rows: rightRows, aggregatedRightRows, ignoredValues } = aggregateRightByKey(right, rightKeyIdx)
+  const { rows: rightRows, ...merges } = aggregateRightByKey(right, rightKeyIdx)
   const extraIndices = rightHeaders.map((_, index) => index).filter((index) => index !== rightKeyIdx)
   const extraHeaders = uniqueHeaders(
     extraIndices.map((index) => rightHeaders[index]!),
@@ -252,8 +270,7 @@ export function leftJoin(
   return {
     cells: out,
     key,
-    aggregatedRightRows,
-    ignoredValues,
+    ...merges,
     orphanRightRows,
     unmatchedLeftRows,
     repeatedLeftRows,

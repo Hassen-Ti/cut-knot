@@ -107,6 +107,8 @@ export function isGeneratedHeader(header: string): boolean {
   return /^\(sans nom \d+\)/.test(header)
 }
 
+export const isNamed = (header: string) => header.trim() !== '' && !isGeneratedHeader(header)
+
 /**
  * Columns are found by name: two « Montant » would both read the first one. The next ones
  * become « Montant (2) »… One header may stay blank, the next become « (sans nom 4) »…

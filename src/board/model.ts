@@ -17,6 +17,8 @@ export type JoinReport = {
   duplicates: number
   /** Text found among the numbers added together, so left out (absent in older projects). */
   ignored?: number
+  /** Numbers taken for codes, so written once although several rows held them. */
+  mergedCodes?: number
   /** Rows of `main` that found nothing in `other`. */
   unmatched: number
   /** Rows of `other` that no row of `main` asked for. */

@@ -36,8 +36,10 @@ export type WorkspaceState = {
   connectors: Connector[]
   log: TimelineEntry[]
   comments: PinnedComment[]
-  /** 'file' notices are not kept here: they follow the `stale` mark of the Sources. */
+  /** 'forge' notices. The others follow the `stale` mark and `unreadFiles`. */
   notices: Notice[]
+  /** Files that could not be compared when the project was opened, see `fileId`. */
+  unreadFiles: string[]
   /** Changed files whose notice was closed, see `fileId`. */
   closedFileNotices: string[]
   nextId: number
@@ -70,6 +72,7 @@ let state: WorkspaceState = {
   log: [...defaultLog],
   comments: [],
   notices: [],
+  unreadFiles: [],
   closedFileNotices: [],
   nextId: 1,
   provenanceRows: [],
@@ -190,28 +193,42 @@ export function liveNotices(): Notice[] {
   const files = changedFiles()
     .filter(({ id }) => !state.closedFileNotices.includes(id))
     .map(({ notice }) => notice)
-  const others = state.notices.filter(
-    ({ kind, itemId }) =>
-      kind === 'unread' || state.items.some((it) => it.id === itemId && !it.forgeLocked),
+  const forge = state.notices.filter(({ itemId }) =>
+    state.items.some((it) => it.id === itemId && !it.forgeLocked),
   )
-  return [...files, ...others]
+  return [...files, ...unreadNotice(), ...forge]
 }
 
 export function dismissNotices() {
-  state = { ...state, notices: [], closedFileNotices: changedFiles().map(({ id }) => id) }
+  state = { ...state, notices: [], unreadFiles: [], closedFileNotices: changedFiles().map(({ id }) => id) }
   emit()
 }
 
-/** Some files could not be compared with the project: one message for all of them. */
-export function noticeUnreadFiles(filePaths: string[]) {
-  const names = [...new Set(filePaths.map(fileBaseName))]
+/** One message for all the files that could not be compared with the project. */
+function unreadNotice(): Notice[] {
+  const paths = state.items.flatMap(({ id, filePath, error }) =>
+    filePath && !error && state.unreadFiles.includes(fileId(id, filePath)) ? [filePath] : [],
+  )
+  if (paths.length === 0) return []
+  const names = [...new Set(paths.map(fileBaseName))]
   const shown = names.slice(0, 3).map((name) => `« ${name} »`).join(', ')
   const more = names.length > 3 ? ` et ${names.length - 3} de plus` : ''
-  addNotice({
-    kind: 'unread',
-    itemId: '',
-    text: `Impossible de vérifier si le fichier a changé depuis l'enregistrement : ${shown}${more}`,
-  })
+  const text = `Impossible de vérifier si le fichier a changé depuis l'enregistrement : ${shown}${more}`
+  return [{ kind: 'unread', itemId: '', text }]
+}
+
+export function noticeUnreadFiles(files: { id: string; filePath: string }[]) {
+  state = { ...state, unreadFiles: files.map(({ id, filePath }) => fileId(id, filePath)) }
+  // Another project may have been opened meanwhile.
+  const [notice] = unreadNotice()
+  if (notice) pushWorkspaceLog(notice.text)
+}
+
+/** The file could be read, or is known to have changed: no longer in doubt. */
+export function fileChecked(sourceId: string, filePath: string) {
+  const unreadFiles = state.unreadFiles.filter((id) => id !== fileId(sourceId, filePath))
+  state = { ...state, unreadFiles }
+  emit()
 }
 
 /** Goldens whose Forge work was dropped because their Sources changed. */
@@ -299,11 +316,9 @@ export function markSourceFileChanged(sourceId: string, filePath: string) {
   }
   const closedFileNotices = state.closedFileNotices.filter((id) => id !== fileId(sourceId, filePath))
   state = { ...state, closedFileNotices }
+  fileChecked(sourceId, filePath)
   const source = state.items.find(sameFile)
-  if (!source || source.stale) {
-    emit()
-    return
-  }
+  if (!source || source.stale) return
   // Not a change made by the user: nothing new to save.
   state = {
     ...state,
@@ -400,7 +415,7 @@ export function undoLogEntry(logId: string): boolean {
     items: computed,
     connectors: structuredClone(snap.connectors),
     comments: structuredClone(snap.comments),
-    notices: state.notices.filter((n) => n.kind === 'unread' || snap.notices.includes(n)),
+    notices: state.notices.filter((n) => snap.notices.includes(n)),
     log: state.log.map((entry) =>
       entry.id !== undefined && undone.has(entry.id) ? { ...entry, state: 'deleted' } : entry,
     ),
@@ -468,6 +483,7 @@ export function loadProject(project: CutKnotProject, projectPath?: string | null
     log: project.log.length > 0 ? project.log : [...defaultLog],
     comments: project.comments ?? [],
     notices: [],
+    unreadFiles: [],
     closedFileNotices: [],
     nextId: project.nextId || 1,
     provenanceRows: [],
@@ -506,6 +522,7 @@ export function resetWorkspace() {
     log: [...defaultLog],
     comments: [],
     notices: [],
+    unreadFiles: [],
     closedFileNotices: [],
     nextId: 1,
     provenanceRows: [],

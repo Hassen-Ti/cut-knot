@@ -80,6 +80,7 @@ import {
   applyWorkspaceConnectors,
   applyWorkspaceItems,
   beginUndoable,
+  fileChecked,
   getWorkspace,
   hasUnsavedWork,
   markProjectSaved,
@@ -206,6 +207,14 @@ function GoldenStatus({ item }: { item: BoardItem }) {
       {report.duplicates > 0 && (
         <span title={`Lignes de « ${report.other} » qui avaient la même clé`}>
           {plural(report.duplicates, 'ligne à clé en double additionnée', 'lignes à clé en double additionnées')}
+        </span>
+      )}
+      {(report.mergedCodes ?? 0) > 0 && (
+        <span
+          className="is-warning"
+          title={`« ${report.other} » : nombres d'une colonne de codes, répétés sur plusieurs lignes de même clé`}
+        >
+          {plural(report.mergedCodes ?? 0, 'code répété, écrit une seule fois', 'codes répétés, écrits une seule fois')}
         </span>
       )}
       {(report.ignored ?? 0) > 0 && (
@@ -488,6 +497,7 @@ export default function Board() {
         notify(`« ${loaded.name} » : ${loaded.error}`, true)
         return
       }
+      if (loaded.filePath) fileChecked(id, loaded.filePath)
       // The same file, read again over cells changed by hand.
       const edited =
         before?.cells && before.fileKey !== undefined && before.fileKey !== cellsFingerprint(before.cells)

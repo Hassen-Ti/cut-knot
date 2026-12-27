@@ -1,5 +1,6 @@
 import { isOverlapColumn, onceCounter, overlapReason, type JoinFanout } from './fanout.ts'
 import { numericColumnNames, parseNumber, Total } from './numbers.ts'
+import { isNamed } from './parse.ts'
 
 export const KPI_AGGS = ['sum', 'mean', 'count', 'ratio'] as const
 export type KpiAgg = (typeof KPI_AGGS)[number]
@@ -24,7 +25,7 @@ function columnIndex(headers: string[], name: string | undefined): number {
 }
 
 export function defaultKpiSpec(cells: string[][] | undefined): KpiSpec | null {
-  const cols = numericColumnNames(cells)
+  const cols = numericColumnNames(cells).filter(isNamed)
   if (cols.length === 0) return null
   return { agg: 'mean', column: cols[cols.length - 1] }
 }

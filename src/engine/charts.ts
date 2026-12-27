@@ -8,6 +8,7 @@ import {
   type JoinFanout,
 } from '../csv/fanout.ts'
 import { numberToCell, numericColumnNames, parseNumber, totalOf } from '../csv/numbers.ts'
+import { isNamed } from '../csv/parse.ts'
 import type { EngineTable } from './types.ts'
 
 export const CHART_KINDS = [
@@ -644,21 +645,23 @@ export function defaultChartColumns(cells: EngineTable): {
   series: string
 } {
   const headers = headersOf(cells)
-  const numeric = numericColumnNames(cells).filter((h) => !ID_HEADER.test(h))
+  // Exports often start with an unnamed row number: never a good first choice.
+  const named = headers.filter(isNamed)
+  const numeric = numericColumnNames(cells).filter((h) => isNamed(h) && !ID_HEADER.test(h))
   const value =
     numeric.find((h) => /montant|co[uû]t|prix|€/i.test(h)) ??
     numeric[numeric.length - 1] ??
-    headers[headers.length - 1] ??
+    named[named.length - 1] ??
     ''
   const rows = cells.length - 1
-  const others = headers.filter((h) => h !== value)
+  const others = named.filter((h) => h !== value)
   const repeats = (header: string) => {
     const idx = headers.indexOf(header)
     return new Set(cells.slice(1).map((row) => row[idx] ?? '')).size < rows
   }
   const text = others.filter((h) => !ID_HEADER.test(h) && !numeric.includes(h))
   const ranked = [...text.filter(repeats), ...text, ...others]
-  const category = ranked[0] ?? headers[0] ?? ''
+  const category = ranked[0] ?? named[0] ?? ''
   return { category, value, series: ranked.find((h) => h !== category) ?? category }
 }
 

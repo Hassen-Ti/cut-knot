@@ -174,6 +174,9 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
       if (joined.aggregatedRightRows > 0) {
         parts.push(`${joined.aggregatedRightRows} doublons agrégés`)
       }
+      if (joined.mergedCodes > 0) {
+        parts.push(`${joined.mergedCodes} codes répétés écrits une seule fois`)
+      }
       if (joined.ignoredValues > 0) {
         parts.push(`${joined.ignoredValues} valeurs non numériques ignorées`)
       }

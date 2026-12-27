@@ -3,10 +3,11 @@
 import assert from 'node:assert/strict'
 import { strToU8, zipSync } from 'fflate'
 import { describe, it } from 'node:test'
-import { applyCsvToSource, recomputeBoard } from '../src/board/compute.ts'
+import { applyCsvToSource, cellsFingerprint, recomputeBoard } from '../src/board/compute.ts'
 import { connectorRefusal, type BoardItem, type Connector } from '../src/board/model.ts'
 import {
   computeKpi,
+  defaultKpiSpec,
   formatMeasure,
   kpiSkippedWarning,
   leftJoin,
@@ -32,6 +33,7 @@ import {
   hasUnsavedWork,
   importProjectJson,
   dismissNotices,
+  fileChecked,
   liveNotices,
   markProjectSaved,
   markSourceFileChanged,
@@ -228,7 +230,8 @@ describe('join report', () => {
     const at = board(source('s1', 'tours.csv', tours), source('s2', 'couts.csv', costs))
     assert.deepEqual(at('g').joinReport, {
       main: 'tours.csv', other: 'couts.csv', key: 'ID', duplicates: 0,
-      ignored: 0, unmatched: 0, unused: 0,
+      ignored: 0,
+      mergedCodes: 0, unmatched: 0, unused: 0,
     })
     assert.equal(at('k').measure, '150')
   })
@@ -437,6 +440,17 @@ describe('reading numbers and columns', () => {
     assert.deepEqual(out, [['ID', 'Date', 'Date (2)', 'Date (3)'], ['A', 'mars', 'avril', 'mai']])
   })
 
+  it('a new KPI or chart never starts on a column without a name', () => {
+    const { cells } = leftJoin(
+      parseCsv(',Client,CA\n0,A,100\n1,B,200'),
+      parseCsv(',Client,Zone\n0,A,Nord\n1,B,Sud'),
+    )
+    assert.equal(cells[0]![3], '(sans nom 4)')
+    assert.equal(defaultKpiSpec(cells)?.column, 'CA')
+    const { category, value } = defaultChartColumns(cells)
+    assert.deepEqual([category, value], ['Client', 'CA'])
+  })
+
   it('blank headers are never a join key', () => {
     assert.equal(leftJoin([['', 'A'], ['x', '1']], [['', 'B'], ['x', '2']]).key, null)
   })
@@ -536,13 +550,21 @@ describe('totals', () => {
 
   it('codes repeated on several rows stay one code, amounts stay several amounts', () => {
     const left = [['Client', 'CA'], ['A', '100'], ['B', '200'], ['C', '50'], ['D', '70']]
-    const right = [['Client', 'Dept'], ['A', '75'], ['A', '75'], ['B', '75'], ['C', '2A'], ['D', '2B']]
-    const { cells } = leftJoin(left, right)
-    const g = engineDispatch({ op: 'group_by', cells, categoryColumn: 'Dept', valueColumn: 'CA', agg: 'sum' })
-    assert.ok(g.ok && g.op === 'group_by')
-    assert.deepEqual(g.cells.slice(1).map((r) => r.slice(0, 2)), [['75', '300'], ['2A', '50'], ['2B', '70']])
-    const units = leftJoin([['ID'], ['A']], [['ID', 'M'], ['A', '10'], ['A', '10'], ['B', '10 kg'], ['C', 'n/a']])
-    assert.equal(units.cells[1]![1], '10 | 10')
+    const join = (c: string, d: string) =>
+      leftJoin(left, [['Client', 'Dept'], ['A', '75'], ['A', '75'], ['B', '75'], ['C', c], ['D', d]])
+    const codes = [['2A', '2B'], ['2a', '2b'], ['REF12', 'REF13'], ['REF-12', 'F-1-22'], ['75 bis', '76 ter'], ['FR-75', '2024-T1']]
+    for (const [c, d] of codes) {
+      const { cells, mergedCodes } = join(c!, d!)
+      assert.equal(mergedCodes, 1, 'told on the Golden')
+      const g = engineDispatch({ op: 'group_by', cells, categoryColumn: 'Dept', valueColumn: 'CA', agg: 'sum' })
+      assert.ok(g.ok && g.op === 'group_by')
+      assert.deepEqual(g.cells.slice(1).map((r) => r.slice(0, 2)), [['75', '300'], [c, '50'], [d, '70']])
+    }
+    const amounts = ['1200EUR', 'EUR500', 'EUR 1200', '100K', '10 kg', '10g', '3h', 'n/a', 'lot 3', 'voir facture F12', 'inclus dans lot L3']
+    for (const text of amounts) {
+      const { cells, mergedCodes } = join(text, 'x')
+      assert.deepEqual([cells[1]![2], mergedCodes], ['75 | 75', 0], text)
+    }
   })
 
   it('a blank among repeated rows adds nothing', () => {
@@ -763,6 +785,27 @@ describe('Forge work and files that change', () => {
       onDisk.clear()
       assert.match(await open(), /Impossible de vérifier .* « a.csv »/)
       assert.equal(get('s1').stale, false)
+      // Known to have changed, then read again: no longer in doubt.
+      markSourceFileChanged('s1', 'C:/a.csv')
+      assert.match(texts().join(), /^« a.csv » a changé[^,]*$/)
+      assert.match(await open(), /a changé/)
+      setup()
+      assert.match(await open(), /Impossible/)
+      fileChecked('s1', 'C:/a.csv')
+      assert.deepEqual(texts(), [])
+      // Another project opened during the check says nothing about this one.
+      const checking = flagChangedFiles()
+      resetWorkspace()
+      await checking
+      assert.deepEqual(texts(), [])
+      // Same file, read before blank headers had a generated name.
+      onDisk.set('C:/a.csv', ';Client;;\n0;A;1;\n')
+      const blanks = [['', 'Client', '', ''], ['0', 'A', '1', '']]
+      for (const fileKey of [cellsFingerprint(blanks), undefined]) {
+        resetWorkspace()
+        applyWorkspaceItems([{ ...source('s1', 'a.csv', blanks), filePath: 'C:/a.csv', fileKey }])
+        assert.equal(await open(), '')
+      }
     } finally {
       delete g.window
     }

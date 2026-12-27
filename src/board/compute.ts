@@ -269,6 +269,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         key: key.leftKey === key.rightKey ? key.leftKey : `${key.leftKey} = ${key.rightKey}`,
         duplicates: aggregatedRightRows,
         ignored: joined.ignoredValues,
+        mergedCodes: joined.mergedCodes,
         unmatched: joined.unmatchedLeftRows,
         unused: orphanRightRows,
       },
