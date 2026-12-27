@@ -1,6 +1,5 @@
 import type { JoinFanout } from './fanout.ts'
-import { formatMeasure } from './kpi.ts'
-import { isNumericColumn, parseNumber } from './numbers.ts'
+import { isNumericColumn, numberToCell, parseNumber } from './numbers.ts'
 
 export type JoinKey = {
   leftKey: string
@@ -44,6 +43,8 @@ export type LeftJoinResult = {
   aggregatedRightRows: number
   /** Right-side rows that had no match in the left table. */
   orphanRightRows: number
+  /** Left rows (blank keys included) that found nothing on the right. */
+  unmatchedLeftRows: number
   /** Left rows that received a copy of a right row already matched by an earlier row. */
   repeatedLeftRows: number
   /** Columns whose values repeat, for aggregations. Includes the left table's own fan-out. */
@@ -71,10 +72,7 @@ function mergeNumeric(values: string[]): string {
     if (n !== null) nums.push(n)
   }
   if (nums.length === 0) return ''
-  return formatMeasure(
-    nums.reduce((a, b) => a + b, 0),
-    'sum',
-  )
+  return numberToCell(nums.reduce((a, b) => a + b, 0))
 }
 
 /** One right row per join key. Numeric extras SUM; other extras stay or join with ` | `. */
@@ -157,6 +155,7 @@ export function leftJoin(
     key: null,
     aggregatedRightRows: 0,
     orphanRightRows: 0,
+    unmatchedLeftRows: 0,
     repeatedLeftRows: 0,
     fanout: leftFanout,
   }
@@ -198,6 +197,7 @@ export function leftJoin(
   }
 
   let repeatedLeftRows = 0
+  let unmatchedLeftRows = 0
   const matchedKeys = new Set<string>()
   const out: string[][] = [outHeaders]
   for (const row of left.slice(1)) {
@@ -206,6 +206,8 @@ export function leftJoin(
     if (match) {
       if (matchedKeys.has(keyVal)) repeatedLeftRows++
       matchedKeys.add(keyVal)
+    } else {
+      unmatchedLeftRows++
     }
     const extra = rightExtra.map((col) => match?.[col.index] ?? '')
     const padded = leftHeaders.map((_, i) => row[i] ?? '')
@@ -218,5 +220,13 @@ export function leftJoin(
     repeatedLeftRows > 0 && columns.length > 0
       ? [...(leftFanout ?? []), { key: key.leftKey, columns }]
       : leftFanout
-  return { cells: out, key, aggregatedRightRows, orphanRightRows, repeatedLeftRows, fanout }
+  return {
+    cells: out,
+    key,
+    aggregatedRightRows,
+    orphanRightRows,
+    unmatchedLeftRows,
+    repeatedLeftRows,
+    fanout,
+  }
 }

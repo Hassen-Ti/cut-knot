@@ -236,6 +236,8 @@ export type EngineLeftJoinResponse = {
   key: JoinKey | null
   aggregatedRightRows: number
   orphanRightRows: number
+  /** Left rows (blank keys included) that found nothing on the right. */
+  unmatchedLeftRows: number
   beforeRows: number
   afterRows: number
   affectedRows: number
@@ -287,6 +289,8 @@ export type EngineForgeResponse = {
   kpi?: CreateKpiAction & { measure: string; skippedWarning?: string }
   /** Non-mutating SUM measure when no groupBy summary table was built. */
   measure?: string
+  /** Copied columns of the new `cells`; absent = same as before the tool ran. */
+  fanout?: JoinFanout[]
 }
 
 export type EngineErrorResponse = {

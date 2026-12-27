@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { pickCsvFile } from '../board/files.ts'
 import {
@@ -6,21 +6,83 @@ import {
   KPI_H,
   KPI_W,
   MAX_SOURCES,
-  inboundSourceArrows,
   sourceCount,
   sourceDims,
   type BoardItem,
   type Connector,
 } from '../board/model.ts'
 import { Footer, FORGE_TOOLS, Shell3, Tools, WhatIveDone } from '../components/Shell'
-import { engineDispatch } from '../engine/index.ts'
-import type { ForgeRequest } from '../engine/types.ts'
-import { allocId, getWorkspace, workspaceTables } from '../workspace/store.ts'
+import { lockedCellReason, numericColumnNames, parseNumber } from '../csv/index.ts'
+import { engineDispatch, type GroupByAgg } from '../engine/index.ts'
+import type { ForgeIfRequest, ForgeRequest } from '../engine/types.ts'
+import {
+  allocId,
+  getWorkspace,
+  undoableEntries,
+  undoLast,
+  workspaceTables,
+} from '../workspace/store.ts'
 import { useWorkspace } from '../workspace/useWorkspace.ts'
 
-type Sel = { id: string; r: number; c: number }
+type Sel = { r: number; c: number }
 type SortDir = 'asc' | 'desc'
+type IfOperator = ForgeIfRequest['condition']['operator']
 
+/** Text being typed in the fx bar, tied to the cell and table where typing started. */
+type Draft = Sel & { tableId: string; text: string }
+
+/** Choices of the open tool. Column names are checked against the sheet when read. */
+type ToolForm = {
+  column: string
+  direction: SortDir
+  category: string
+  value: string
+  agg: GroupByAgg
+  operator: IfOperator
+  compare: string
+  thenValue: string
+  elseValue: string
+  target: string
+}
+
+const EMPTY_FORM: ToolForm = {
+  column: '',
+  direction: 'asc',
+  category: '',
+  value: '',
+  agg: 'sum',
+  operator: '>',
+  compare: '',
+  thenValue: '',
+  elseValue: '',
+  target: 'Résultat',
+}
+
+const TOOL_LABELS: Record<ForgeRequest['tool'], string> = {
+  Select: 'Sélection',
+  Filter: 'Filtre',
+  Sort: 'Tri',
+  SUM: 'Somme',
+  IF: 'Si',
+  GroupBy: 'Grouper par',
+}
+
+const AGG_LABELS: Record<GroupByAgg, string> = {
+  sum: 'Somme',
+  avg: 'Moyenne',
+  count: 'Nombre de lignes',
+}
+
+const IF_OPERATORS: Record<IfOperator, string> = {
+  '>': '>',
+  '<': '<',
+  '>=': '≥',
+  '<=': '≤',
+  '=': '=',
+  '!=': '≠',
+}
+
+const NO_TABLE = 'Aucune feuille : importez un fichier CSV ou Excel'
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 
 function colLetter(i: number) {
@@ -40,10 +102,10 @@ function cellRef(r: number, c: number) {
   return `${colLetter(c)}${r + 1}`
 }
 
-function liveSel(sel: Sel | null, rowCount: number): Sel | null {
-  if (!sel) return null
-  if (sel.r < 0 || sel.r >= rowCount) return { ...sel, r: Math.max(0, Math.min(sel.r, rowCount - 1)) }
-  return sel
+/** The selection kept inside the current sheet, whatever a tool or an undo did to it. */
+function liveSel(sel: Sel | null, rowCount: number, colCount: number): Sel | null {
+  if (!sel || rowCount === 0 || colCount === 0) return null
+  return { r: Math.min(sel.r, rowCount - 1), c: Math.min(sel.c, colCount - 1) }
 }
 
 function rangeBounds(a: Sel, b: Sel) {
@@ -55,15 +117,48 @@ function rangeBounds(a: Sel, b: Sel) {
   }
 }
 
-function tableFromItem(item: BoardItem): { headers: string[]; rows: string[][] } {
-  const cells = item.cells ?? []
-  const headers = (cells[0] ?? []).map((h) => h)
-  const rows = cells.slice(1).map((row) => headers.map((_, i) => row[i] ?? ''))
+function tableFromCells(cells: string[][] | undefined): { headers: string[]; rows: string[][] } {
+  const headers = cells?.[0] ?? []
+  const rows = (cells ?? []).slice(1).map((row) => headers.map((_, i) => row[i] ?? ''))
   return { headers, rows }
 }
 
-function cellsFromTable(headers: string[], rows: string[][]): string[][] {
-  return [headers, ...rows.map((row) => headers.map((_, i) => row[i] ?? ''))]
+function readableCells(item: BoardItem | null | undefined): string[][] | undefined {
+  return item && !item.error && item.cells && item.cells.length > 0 ? item.cells : undefined
+}
+
+function emptySheetMessage(item: BoardItem): string {
+  if (item.error) return item.error
+  return item.type === 'golden'
+    ? 'Reliez une ou deux Sources à cette feuille sur le Board'
+    : 'Choisissez un fichier pour cette Source sur le Board'
+}
+
+/** The chosen column, or the first one offered when it is not in this sheet. */
+function pick(name: string, options: string[]): string {
+  return options.includes(name) ? name : (options[0] ?? '')
+}
+
+function ColumnSelect({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string
+  value: string
+  options: string[]
+  onChange: (column: string) => void
+}) {
+  return (
+    <select aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
+      {options.map((name) => (
+        <option key={name} value={name}>
+          {name}
+        </option>
+      ))}
+    </select>
+  )
 }
 
 export default function Forge() {
@@ -74,115 +169,92 @@ export default function Forge() {
     applyConnectors,
     applyCells,
     pushLog,
-    tables,
     beginUndoable,
     undo,
     provenanceRows,
     provenanceKpiId,
   } = useWorkspace()
-  const forgeTables = tables()
+  // Sheets without data stay listed: each one explains why it is empty.
+  const sheets = items.filter((it) => it.type === 'source' || it.type === 'golden')
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const tableParam = searchParams.get('table')
 
-  const [activeId, setActiveId] = useState<string | null>(null)
-  const active = forgeTables.find((t) => t.id === activeId) ?? forgeTables[0] ?? null
+  const [activeId, setActiveId] = useState<string | null>(tableParam)
+  const active =
+    sheets.find((t) => t.id === activeId) ?? sheets.find((t) => readableCells(t)) ?? sheets[0] ?? null
   const activeIdResolved = active?.id ?? null
+  const cells = readableCells(active)
+  const ready = cells !== undefined
+
+  // Only a new ?table= moves the user; afterwards the tab they pick stays.
+  useEffect(() => {
+    if (tableParam) setActiveId(tableParam)
+  }, [tableParam])
 
   useEffect(() => {
-    if (tableParam && forgeTables.some((t) => t.id === tableParam)) {
-      setActiveId(tableParam)
-      return
-    }
-    if (!activeIdResolved) {
-      setActiveId(null)
-      return
-    }
-    if (activeId !== activeIdResolved) setActiveId(activeIdResolved)
-  }, [activeId, activeIdResolved, tableParam, forgeTables])
+    if (activeId === null) setActiveId(activeIdResolved)
+  }, [activeId, activeIdResolved])
 
-  const { headers, rows } = useMemo(
-    () => (active ? tableFromItem(active) : { headers: [] as string[], rows: [] as string[][] }),
-    [active],
-  )
+  const { headers, rows } = useMemo(() => tableFromCells(cells), [cells])
 
-  const [selected, setSelected] = useState<Sel | null>(null)
-  const [barText, setBarText] = useState('')
-  const committedBar = useRef('')
-  const selectedRef = useRef<Sel | null>(null)
-  const barTextRef = useRef('')
-  selectedRef.current = selected
-  barTextRef.current = barText
+  const [selected, setSelected] = useState<Sel>({ r: 0, c: 0 })
+  const [draft, setDraftState] = useState<Draft | null>(null)
+  const draftRef = useRef<Draft | null>(null)
+  const setDraft = useCallback((next: Draft | null) => {
+    draftRef.current = next
+    setDraftState(next)
+  }, [])
 
-  const [showFilter, setShowFilter] = useState(false)
   const [filters, setFilters] = useState<Record<number, string>>({})
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
-  const skipBlurCommit = useRef(false)
+  /** Why the last typed value was refused — kept apart so a tool result cannot hide it. */
+  const [cellError, setCellError] = useState<string | null>(null)
   const [rangeEnd, setRangeEnd] = useState<Sel | null>(null)
   const anchorRef = useRef<Sel | null>(null)
   const draggingRef = useRef(false)
   const [dragging, setDragging] = useState(false)
   const [forgeTool, setForgeTool] = useState<string>('Select')
+  const [form, setForm] = useState<ToolForm>(EMPTY_FORM)
+  const patchForm = (patch: Partial<ToolForm>) => setForm((prev) => ({ ...prev, ...patch }))
   const [aiJournal, setAiJournal] = useState<{ title: string; detail: string } | null>({
     title: 'Filtrer Km > 100',
     detail: 'Proposition déterministe (fixture) — accepter applique le filtre sur la feuille active.',
   })
 
   const scope = active?.text ?? 'Forge'
-
-  const syncSelectionToSheet = useCallback(
-    (nextHeaders: string[], nextRows: string[][]) => {
-      if (nextRows.length === 0 || nextHeaders.length === 0) {
-        selectedRef.current = null
-        anchorRef.current = null
-        setSelected(null)
-        setRangeEnd(null)
-        setBarText('')
-        barTextRef.current = ''
-        committedBar.current = ''
-        return
-      }
-      const prev = selectedRef.current
-      const r = prev && prev.r < nextRows.length ? prev.r : 0
-      const c = prev && prev.c < nextHeaders.length ? prev.c : 0
-      const nextSel: Sel = { id: `row-${r}`, r, c }
-      selectedRef.current = nextSel
-      anchorRef.current = nextSel
-      setSelected(nextSel)
-      setRangeEnd(null)
-      const shown = nextRows[r]?.[c] ?? ''
-      setBarText(shown)
-      barTextRef.current = shown
-      committedBar.current = shown
-    },
-    [],
-  )
+  const showFilter = ready && forgeTool === 'Filter'
 
   useEffect(() => {
-    syncSelectionToSheet(headers, rows)
+    anchorRef.current = null
+    setRangeEnd(null)
     setFilters({})
-    setShowFilter(false)
-    setStatusMsg(null)
-    // Only when switching active table
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setForgeTool('Select')
   }, [activeIdResolved])
+
+  const activeFilters = useMemo(
+    () =>
+      Object.entries(filters)
+        .map(([ci, v]) => ({ ci: Number(ci), text: v.trim() }))
+        .filter(({ ci, text }) => text !== '' && ci < headers.length),
+    [filters, headers],
+  )
 
   /** Indices into `rows` after column filters — never materialize 350k wrapper objects. */
   const filteredIndices = useMemo(() => {
-    const activeFilters = Object.entries(filters).filter(([, v]) => v.trim())
     if (!activeFilters.length) return null as number[] | null
     const out: number[] = []
     for (let i = 0; i < rows.length; i += 1) {
       const row = rows[i]!
-      const ok = activeFilters.every(([ci, q]) =>
-        String(row[Number(ci)] ?? '')
+      const ok = activeFilters.every(({ ci, text }) =>
+        String(row[ci] ?? '')
           .toLowerCase()
-          .includes(q.trim().toLowerCase()),
+          .includes(text.toLowerCase()),
       )
       if (ok) out.push(i)
     }
     return out
-  }, [rows, filters])
+  }, [rows, activeFilters])
 
   const filteredCount = filteredIndices?.length ?? rows.length
 
@@ -203,7 +275,7 @@ export default function Forge() {
     const ro = new ResizeObserver(sync)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [activeIdResolved, showFilter])
+  }, [activeIdResolved, ready, showFilter])
 
   const virtStart = Math.max(0, Math.floor(scrollTop / FORGE_ROW_H) - FORGE_OVERSCAN)
   const virtEnd = Math.min(
@@ -220,16 +292,46 @@ export default function Forge() {
   const topPad = virtStart * FORGE_ROW_H
   const bottomPad = Math.max(0, (filteredCount - virtEnd) * FORGE_ROW_H)
 
+  /** Write the typed value where it was typed, whatever is selected or open now. */
+  const commitDraft = useCallback(() => {
+    const typed = draftRef.current
+    if (!typed) return
+    setDraft(null)
+    const table = getWorkspace().items.find((it) => it.id === typed.tableId)
+    const tableCells = readableCells(table)
+    const row = tableCells?.[typed.r + 1]
+    const column = tableCells?.[0]?.[typed.c]
+    if (!table || !tableCells || !row || column === undefined) return
+    const before = row[typed.c] ?? ''
+    const text = typed.text.trim()
+    if (text === before.trim()) return
+    const reason = lockedCellReason(tableCells, typed.r, column, table.joinFanout)
+    if (reason) {
+      const other = table.joinReport?.other
+      setCellError(other ? `${reason} (${other})` : reason)
+      return
+    }
+    beginUndoable(`${cellRef(typed.r, typed.c)} : « ${before} » → « ${text} »`)
+    const next = tableCells.slice()
+    next[typed.r + 1] = tableCells[0]!.map((_, i) => (i === typed.c ? text : (row[i] ?? '')))
+    applyCells(table.id, next)
+  }, [applyCells, beginUndoable, setDraft])
+
+  // Leaving the page while typing fires no blur.
+  useEffect(() => commitDraft, [commitDraft])
+
   const runForgeOn = useCallback(
     (tableId: string, forge: ForgeRequest) => {
+      commitDraft()
       const table = getWorkspace().items.find((it) => it.id === tableId)
-      if (!table?.cells) {
-        setStatusMsg('Aucune table — importez un CSV sur le Board ou via Ajouter')
+      const tableCells = readableCells(table)
+      if (!table || !tableCells) {
+        setStatusMsg(table ? emptySheetMessage(table) : NO_TABLE)
         return null
       }
       const result = engineDispatch({
         op: 'forge',
-        cells: table.cells,
+        cells: tableCells,
         forge,
         fanout: table.joinFanout,
       })
@@ -238,8 +340,13 @@ export default function Forge() {
         pushLog(result.log)
         return null
       }
-      beginUndoable(result.log, forge.tool === 'GroupBy' || forge.tool === 'Filter' ? 'current' : 'done')
-      applyCells(table.id, result.cells)
+      if (result.tool === 'Select' || (result.tool === 'Filter' && result.affectedRows === 0)) {
+        setStatusMsg(result.tool === 'Filter' ? 'Filtre : aucune ligne à retirer' : null)
+        return result
+      }
+      beginUndoable(result.log)
+      // SUM only reads the table: writing it back would drop or set Forge locks for nothing.
+      if (result.cells !== tableCells) applyCells(table.id, result.cells, result.fanout)
 
       if (result.kpi) {
         const kpiItem: BoardItem = {
@@ -260,49 +367,28 @@ export default function Forge() {
           kpiDenominator: result.kpi.denominator,
           kpiSkippedWarning: result.kpi.skippedWarning,
         }
-        const live = getWorkspace()
-        applyItems([...live.items, kpiItem])
-        const goldenId =
-          table.type === 'golden'
-            ? table.id
-            : live.items.find(
-                (item) =>
-                  item.type === 'golden' &&
-                  inboundSourceArrows(item.id, live.items, live.connectors).some(
-                    (source) => source.id === table.id,
-                  ),
-              )?.id
-        if (goldenId) {
-          const connector: Connector = {
-            id: allocId('c'),
-            type: 'connector',
-            fromId: goldenId,
-            toId: kpiItem.id,
-          }
-          applyConnectors([...getWorkspace().connectors, connector])
+        const connector: Connector = {
+          id: allocId('c'),
+          type: 'connector',
+          fromId: table.id,
+          toId: kpiItem.id,
         }
+        // Arrow first: a KPI computed without one would log « Reliez ce bloc à une feuille ».
+        applyConnectors([...getWorkspace().connectors, connector])
+        applyItems([...getWorkspace().items, kpiItem])
         pushLog(`KPI « ${result.kpi.title} » = ${result.kpi.measure}`)
       }
 
       if (result.measure) {
         setStatusMsg(result.log)
+      } else if (forge.tool === 'IF') {
+        setStatusMsg(`Colonne « ${forge.targetColumn} » remplie (${result.afterRows} lignes)`)
       } else {
-        setStatusMsg(`${result.tool}: ${result.beforeRows} → ${result.afterRows} lignes`)
+        setStatusMsg(`${TOOL_LABELS[result.tool]} : ${result.beforeRows} → ${result.afterRows} lignes`)
       }
       return result
     },
-    [applyCells, applyConnectors, applyItems, beginUndoable, pushLog],
-  )
-
-  const runForge = useCallback(
-    (forge: ForgeRequest) => {
-      if (!activeIdResolved) {
-        setStatusMsg('Aucune table — importez un CSV sur le Board ou via Ajouter')
-        return null
-      }
-      return runForgeOn(activeIdResolved, forge)
-    },
-    [activeIdResolved, runForgeOn],
+    [applyCells, applyConnectors, applyItems, beginUndoable, commitDraft, pushLog],
   )
 
   useEffect(() => {
@@ -333,90 +419,56 @@ export default function Forge() {
     }
   }, [runForgeOn])
 
-  const commitToCell = useCallback(
-    (sel: Sel, text: string) => {
-      if (!active?.cells) return false
-      const trimmed = text.trim()
-      if (trimmed === committedBar.current.trim()) return false
-      const headersNow = active.cells[0] ?? []
-      const body = active.cells.slice(1).map((row) => headersNow.map((_, i) => row[i] ?? ''))
-      if (sel.r < 0 || sel.r >= body.length || sel.c < 0 || sel.c >= headersNow.length) return false
-      body[sel.r]![sel.c] = trimmed
-      committedBar.current = trimmed
-      beginUndoable(`Edited ${colLetter(sel.c)}${sel.r + 1} (${body.length} → ${body.length} lignes)`)
-      applyCells(active.id, cellsFromTable(headersNow, body))
-      return true
-    },
-    [active, applyCells, beginUndoable],
-  )
+  const selectedLive = liveSel(selected, rows.length, headers.length)
+  const selectedValue = selectedLive ? (rows[selectedLive.r]?.[selectedLive.c] ?? '') : ''
+  const barText =
+    draft &&
+    draft.tableId === activeIdResolved &&
+    draft.r === selectedLive?.r &&
+    draft.c === selectedLive.c
+      ? draft.text
+      : selectedValue
 
-  const applyBar = useCallback(() => {
-    const sel = selectedRef.current
-    if (!sel) return
-    commitToCell(sel, barTextRef.current)
-  }, [commitToCell])
+  const onBarChange = (text: string) => {
+    if (!activeIdResolved || !selectedLive) return
+    setCellError(null)
+    setDraft({ ...selectedLive, tableId: activeIdResolved, text })
+  }
 
   const onBarKey = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
       e.preventDefault()
-      applyBar()
-      ;(e.target as HTMLInputElement).blur()
+      e.currentTarget.blur()
     } else if (e.key === 'Escape') {
       e.preventDefault()
-      setBarText(committedBar.current)
-      barTextRef.current = committedBar.current
-      ;(e.target as HTMLInputElement).blur()
+      setDraft(null)
+      e.currentTarget.blur()
     }
   }
 
-  const onBarBlur = () => {
-    if (skipBlurCommit.current) {
-      skipBlurCommit.current = false
-      return
+  /** The grid cancels mousedown (drag selection), so the focused field gets no blur by itself. */
+  const leaveField = () => {
+    commitDraft()
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+  }
+
+  const selectCell = (r: number, c: number, asAnchor: boolean) => {
+    setSelected({ r, c })
+    if (asAnchor) {
+      anchorRef.current = { r, c }
+      setRangeEnd(null)
     }
-    applyBar()
   }
-
-  const prepareSelectionMouseDown = (cur: Sel | null) => {
-    skipBlurCommit.current = true
-    if (cur) commitToCell(cur, barTextRef.current)
-  }
-
-  const selectCell = useCallback(
-    (dataIndex: number, c: number, opts?: { asAnchor?: boolean; updateBar?: boolean }) => {
-      const asAnchor = opts?.asAnchor !== false
-      const updateBar = opts?.updateBar !== false
-      const shown = rows[dataIndex]?.[c] ?? ''
-      const nextSel: Sel = { id: `row-${dataIndex}`, r: dataIndex, c }
-      if (updateBar) {
-        selectedRef.current = nextSel
-        setSelected(nextSel)
-        setBarText(shown)
-        barTextRef.current = shown
-        committedBar.current = shown
-      }
-      if (asAnchor) {
-        anchorRef.current = nextSel
-        setRangeEnd(null)
-      }
-      return nextSel
-    },
-    [rows],
-  )
 
   const onCellMouseDown = (e: ReactMouseEvent, dataIndex: number, c: number) => {
-    const cur = selectedRef.current
-    const same = cur && cur.r === dataIndex && cur.c === c
-    if (!same && cur) prepareSelectionMouseDown(cur)
-    else skipBlurCommit.current = true
-
-    if (e.shiftKey && (anchorRef.current || cur)) {
-      if (!anchorRef.current && cur) anchorRef.current = cur
-      selectCell(dataIndex, c, { asAnchor: false, updateBar: true })
+    leaveField()
+    if (e.shiftKey && (anchorRef.current || selectedLive)) {
+      if (!anchorRef.current) anchorRef.current = selectedLive
+      selectCell(dataIndex, c, false)
       setRangeEnd(null)
       return
     }
-    selectCell(dataIndex, c, { asAnchor: true, updateBar: true })
+    selectCell(dataIndex, c, true)
     draggingRef.current = true
     setDragging(true)
   }
@@ -424,46 +476,42 @@ export default function Forge() {
   const onColLetterMouseDown = (e: ReactMouseEvent, ci: number) => {
     if (e.button !== 0) return
     e.preventDefault()
+    leaveField()
     if (filteredCount === 0) return
-    const cur = selectedRef.current
-    prepareSelectionMouseDown(cur)
     const first = filteredIndices ? filteredIndices[0]! : 0
     const last = filteredIndices ? filteredIndices[filteredCount - 1]! : rows.length - 1
     const multiRows = first !== last
-    if (e.shiftKey && (anchorRef.current || cur)) {
-      if (!anchorRef.current && cur) anchorRef.current = cur
-      const a = anchorRef.current!
-      anchorRef.current = { id: `row-${first}`, r: first, c: a.c }
-      selectCell(first, ci, { asAnchor: false, updateBar: true })
-      setRangeEnd(multiRows || a.c !== ci ? { id: `row-${last}`, r: last, c: ci } : null)
+    const a = anchorRef.current ?? selectedLive
+    if (e.shiftKey && a) {
+      anchorRef.current = { r: first, c: a.c }
+      selectCell(first, ci, false)
+      setRangeEnd(multiRows || a.c !== ci ? { r: last, c: ci } : null)
       return
     }
-    selectCell(first, ci, { asAnchor: true, updateBar: true })
-    if (multiRows) setRangeEnd({ id: `row-${last}`, r: last, c: ci })
+    selectCell(first, ci, true)
+    if (multiRows) setRangeEnd({ r: last, c: ci })
   }
 
   const onRowNumMouseDown = (e: ReactMouseEvent, dataIndex: number) => {
     if (e.button !== 0) return
     e.preventDefault()
+    leaveField()
     const lastC = headers.length - 1
     if (lastC < 0) return
-    const cur = selectedRef.current
-    prepareSelectionMouseDown(cur)
-    if (e.shiftKey && (anchorRef.current || cur)) {
-      if (!anchorRef.current && cur) anchorRef.current = cur
-      const a = anchorRef.current!
-      anchorRef.current = { id: a.id, r: a.r, c: 0 }
-      selectCell(dataIndex, 0, { asAnchor: false, updateBar: true })
-      setRangeEnd(a.r !== dataIndex || lastC > 0 ? { id: `row-${dataIndex}`, r: dataIndex, c: lastC } : null)
+    const a = anchorRef.current ?? selectedLive
+    if (e.shiftKey && a) {
+      anchorRef.current = { r: a.r, c: 0 }
+      selectCell(dataIndex, 0, false)
+      setRangeEnd(a.r !== dataIndex || lastC > 0 ? { r: dataIndex, c: lastC } : null)
       return
     }
-    selectCell(dataIndex, 0, { asAnchor: true, updateBar: true })
-    if (lastC > 0) setRangeEnd({ id: `row-${dataIndex}`, r: dataIndex, c: lastC })
+    selectCell(dataIndex, 0, true)
+    if (lastC > 0) setRangeEnd({ r: dataIndex, c: lastC })
   }
 
   const onCellMouseEnter = (dataIndex: number, c: number) => {
     if (!draggingRef.current) return
-    setRangeEnd({ id: `row-${dataIndex}`, r: dataIndex, c })
+    setRangeEnd({ r: dataIndex, c })
   }
 
   useEffect(() => {
@@ -476,82 +524,10 @@ export default function Forge() {
     return () => window.removeEventListener('mouseup', endDrag)
   }, [])
 
-  const applyFilters = () => {
-    if (!active) return
-    const predicates = Object.entries(filters)
-      .filter(([, v]) => v.trim())
-      .map(([ci, v]) => ({
-        column: headers[Number(ci)] ?? colLetter(Number(ci)),
-        contains: v.trim(),
-      }))
-    runForge({ tool: 'Filter', predicates })
-    setFilters({})
-    setShowFilter(false)
-  }
-
-  const clearFilters = () => {
-    setFilters({})
-    runForge({ tool: 'Filter', predicates: [] })
-    setShowFilter(false)
-  }
-
-  const doSort = (colIndex: number, direction: SortDir) => {
-    const column = headers[colIndex]
-    if (!column) return
-    runForge({ tool: 'Sort', column, direction })
-  }
-
-  const onSortBtn = () => {
-    const col = selected?.c ?? 0
-    doSort(col, 'asc')
-  }
-
-  const doSum = () => {
-    const col = selected?.c ?? -1
-    const column = col >= 0 ? headers[col] : undefined
-    if (!column) {
-      setStatusMsg('SUM — sélectionnez une colonne numérique')
-      return
-    }
-    runForge({ tool: 'SUM', column })
-  }
-
-  const doGroupBy = () => {
-    const valueCol = selected?.c ?? -1
-    const valueColumn = valueCol >= 0 ? headers[valueCol] : undefined
-    const categoryColumn =
-      headers.find((h) => /zone|région|region|cat|type/i.test(h)) ?? headers[0]
-    if (!valueColumn || !categoryColumn) {
-      setStatusMsg('GroupBy — sélectionnez une colonne numérique (catégorie auto)')
-      return
-    }
-    runForge({
-      tool: 'GroupBy',
-      categoryColumn,
-      valueColumn,
-      agg: 'sum',
-    })
-  }
-
-  const doIf = () => {
-    const kmIdx = headers.findIndex((h) => /^km$/i.test(h))
-    const targetCol = kmIdx >= 0 ? kmIdx : selected?.c ?? 0
-    const column = headers[targetCol]
-    if (!column) {
-      setStatusMsg('IF — aucune colonne')
-      return
-    }
-    runForge({
-      tool: 'IF',
-      condition: { column, operator: '>', value: 150 },
-      thenValue: 'long',
-      elseValue: 'short',
-      targetColumn: 'Trajet',
-    })
-  }
-
   const switchFile = (id: string) => {
+    commitDraft()
     setActiveId(id)
+    setStatusMsg(null)
   }
 
   const addFile = async () => {
@@ -566,8 +542,9 @@ export default function Forge() {
       pushLog(`Erreur « ${loaded.name} »`)
       return
     }
-    const cells = loaded.cells
     const dims = sourceDims('chip', loaded.name)
+    // An import is an action too: otherwise undoing the previous one would erase it unseen.
+    beginUndoable(`Forge import « ${loaded.name} »: ${Math.max(0, loaded.cells.length - 1)} lignes`)
     const current = getWorkspace().items
     const item: BoardItem = {
       id: allocId('s'),
@@ -578,105 +555,129 @@ export default function Forge() {
       h: dims.h,
       text: loaded.name || EMPTY_SOURCE_LABEL,
       view: 'chip',
-      cells,
+      cells: loaded.cells,
       filePath: loaded.filePath,
     }
     applyItems([...current, item])
-    pushLog(`Forge import « ${loaded.name} »: ${Math.max(0, cells.length - 1)} lignes`)
     setActiveId(item.id)
     setStatusMsg(null)
   }
 
-  const selectedLive = liveSel(selected, rows.length)
-  const rangeEndLive = liveSel(rangeEnd, rows.length)
-  const anchorLive = liveSel(anchorRef.current, rows.length) ?? selectedLive
+  const rangeEndLive = liveSel(rangeEnd, rows.length, headers.length)
+  const anchorLive = liveSel(anchorRef.current, rows.length, headers.length) ?? selectedLive
   const rangeOther = rangeEndLive ?? selectedLive
   const bounds =
     selectedLive && anchorLive && rangeOther ? rangeBounds(anchorLive, rangeOther) : null
   const isMultiRange = Boolean(bounds && (bounds.r0 !== bounds.r1 || bounds.c0 !== bounds.c1))
 
-  const onForgeTool = (t: string) => {
-    setForgeTool(t)
-    if (t === 'Select') {
-      setShowFilter(false)
-      return
-    }
-    if (t === 'Filter') {
-      setShowFilter(true)
-      return
-    }
-    if (t === 'Sort') {
-      onSortBtn()
-      return
-    }
-    if (t === 'SUM') {
-      doSum()
-      return
-    }
-    if (t === 'IF') {
-      doIf()
-      return
-    }
-    if (t === 'GroupBy') {
-      doGroupBy()
-      return
-    }
-  }
+  const columns = [...new Set(headers)]
+  const needsNumbers = forgeTool === 'SUM' || forgeTool === 'GroupBy'
+  const numericColumns = needsNumbers ? [...new Set(numericColumnNames(cells))] : []
 
-  const applyActiveTool = () => {
-    if (forgeTool === 'Filter' || showFilter) {
-      applyFilters()
-      return
-    }
-    if (forgeTool === 'Sort') {
-      onSortBtn()
-      return
-    }
-    if (forgeTool === 'SUM') {
-      doSum()
-      return
-    }
-    if (forgeTool === 'IF') {
-      doIf()
-      return
-    }
-    if (forgeTool === 'GroupBy') {
-      doGroupBy()
-    }
-  }
-
-  const clearActiveTool = () => {
-    if (forgeTool === 'Filter' || showFilter) {
-      clearFilters()
-      return
-    }
-    setForgeTool('Select')
-    setShowFilter(false)
+  /** Open a tool's form, filled in from the selected column. Nothing runs before « Appliquer ». */
+  const openTool = (tool: string, column = headers[selectedLive?.c ?? 0] ?? '') => {
+    commitDraft()
     setStatusMsg(null)
+    if (tool !== 'Filter') setFilters({})
+    const numeric = tool === 'SUM' || tool === 'GroupBy' ? numericColumnNames(cells) : []
+    patchForm({
+      column,
+      value: column,
+      category:
+        tool === 'GroupBy' && numeric.includes(column)
+          ? (headers.find((h) => /zone|région|region|cat|type/i.test(h)) ?? '')
+          : column,
+    })
+    setForgeTool(tool)
   }
+
+  const closeTool = () => {
+    setFilters({})
+    setForgeTool('Select')
+  }
+
+  const buildRequest = (): ForgeRequest | string => {
+    switch (forgeTool) {
+      case 'Filter':
+        if (activeFilters.length === 0) return 'Filtre vide : tapez un texte sous une colonne'
+        return {
+          tool: 'Filter',
+          predicates: activeFilters.map(({ ci, text }) => ({ column: headers[ci]!, contains: text })),
+        }
+      case 'Sort':
+        return { tool: 'Sort', column: pick(form.column, columns), direction: form.direction }
+      case 'SUM':
+        if (numericColumns.length === 0) return 'Aucune colonne de nombres'
+        return { tool: 'SUM', column: pick(form.column, numericColumns) }
+      case 'GroupBy': {
+        const categoryColumn = pick(form.category, columns)
+        if (form.agg !== 'count' && numericColumns.length === 0) return 'Aucune colonne de nombres'
+        return {
+          tool: 'GroupBy',
+          categoryColumn,
+          valueColumn: form.agg === 'count' ? categoryColumn : pick(form.value, numericColumns),
+          agg: form.agg,
+        }
+      }
+      case 'IF': {
+        const targetColumn = form.target.trim()
+        if (!targetColumn) return 'Donnez un nom à la colonne à remplir'
+        if (!form.thenValue.trim() && !form.elseValue.trim()) return 'Remplissez « alors » ou « sinon »'
+        const ordered = form.operator !== '=' && form.operator !== '!='
+        if (ordered && parseNumber(form.compare) === null) return 'Entrez un nombre à comparer'
+        return {
+          tool: 'IF',
+          condition: {
+            column: pick(form.column, columns),
+            operator: form.operator,
+            value: form.compare.trim(),
+          },
+          thenValue: form.thenValue.trim(),
+          elseValue: form.elseValue.trim(),
+          targetColumn,
+        }
+      }
+      default:
+        return { tool: 'Select' }
+    }
+  }
+
+  const applyTool = (e?: FormEvent) => {
+    e?.preventDefault()
+    commitDraft()
+    if (!activeIdResolved) return
+    const request = buildRequest()
+    if (typeof request === 'string') {
+      setStatusMsg(request)
+      return
+    }
+    if (runForgeOn(activeIdResolved, request)) closeTool()
+  }
+
+  const undoLatest = useCallback(() => {
+    commitDraft()
+    setStatusMsg(undoLast() ? 'Annulé' : 'Rien à annuler')
+  }, [commitDraft])
 
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       const target = e.target as HTMLElement | null
       const tag = target?.tagName
-      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable)
+      const editingText = tag === 'INPUT' || tag === 'TEXTAREA' || Boolean(target?.isContentEditable)
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        if (editingText) return
         e.preventDefault()
-        const latest = log.find((entry) => entry.id && entry.state === 'done')
-        if (latest?.id && undo(latest.id)) setStatusMsg('Annulé')
+        undoLatest()
         return
       }
-      if (e.key === 'Escape' && !typing) {
+      if (e.key === 'Escape' && !editingText && tag !== 'SELECT') {
         e.preventDefault()
         navigate('/board')
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [log, navigate, undo])
-
-  const forgeActiveTool = showFilter && forgeTool === 'Filter' ? 'Filter' : forgeTool
-  const showContextBar = forgeActiveTool !== 'Select'
+  }, [navigate, undoLatest])
 
   const widItems = log.slice(0, 12).map((entry) => ({
     id: entry.id,
@@ -686,23 +687,40 @@ export default function Forge() {
   }))
   const dayLabel = nowHHMM()
   const highlightRows = provenanceKpiId ? new Set(provenanceRows) : null
+  const statusText = [cellError, statusMsg].filter(Boolean).join(' · ')
 
   return (
     <Shell3
       hideTools
       center={
-        <section className="panel forge-zoom" data-testid="forge-zoom">
+        <section
+          className="panel forge-zoom"
+          data-testid="forge-zoom"
+          onMouseDownCapture={() => setCellError(null)}
+        >
           <div className="forge-zoom-header">
             <div className="forge-zoom-title" data-testid="forge-zoom-title">
               MODE ZOOM · {active?.text ?? 'Feuille propre'} (édition directe)
             </div>
-            <Tools
-              pill
-              variant="forge"
-              tools={FORGE_TOOLS}
-              active={forgeActiveTool}
-              onSelect={onForgeTool}
-            />
+            <fieldset className="forge-tools" disabled={!ready}>
+              <Tools
+                pill
+                variant="forge"
+                tools={FORGE_TOOLS}
+                active={forgeTool}
+                onSelect={(tool) => openTool(tool)}
+              />
+            </fieldset>
+            <button
+              type="button"
+              className="forge-back-btn"
+              data-testid="forge-annuler"
+              disabled={undoableEntries().length === 0}
+              title="Annuler la dernière action (Ctrl+Z)"
+              onClick={undoLatest}
+            >
+              Annuler
+            </button>
             <button
               type="button"
               className="forge-back-btn"
@@ -712,33 +730,137 @@ export default function Forge() {
               ← Retour au canevas
             </button>
           </div>
-          {showContextBar && (
-            <div className="forge-context-bar" data-testid="forge-context-bar">
-              <span className="ctx-label">
-                {forgeActiveTool === 'Filter'
-                  ? 'Filtre'
-                  : forgeActiveTool === 'GroupBy'
-                    ? 'Grouper par'
-                    : forgeActiveTool}
-              </span>
-              <button
-                type="button"
-                className="primary"
-                data-testid="forge-appliquer"
-                onClick={applyActiveTool}
-              >
+          {ready && forgeTool !== 'Select' && (
+            <form className="forge-context-bar" data-testid="forge-context-bar" onSubmit={applyTool}>
+              <span className="ctx-label">{TOOL_LABELS[forgeTool as ForgeRequest['tool']]}</span>
+              {forgeTool === 'Filter' && <span>Tapez un texte sous une ou plusieurs colonnes</span>}
+              {forgeTool === 'Sort' && (
+                <>
+                  <ColumnSelect
+                    label="Colonne à trier"
+                    value={pick(form.column, columns)}
+                    options={columns}
+                    onChange={(column) => patchForm({ column })}
+                  />
+                  <select
+                    aria-label="Ordre"
+                    value={form.direction}
+                    onChange={(e) => patchForm({ direction: e.target.value as SortDir })}
+                  >
+                    <option value="asc">Croissant</option>
+                    <option value="desc">Décroissant</option>
+                  </select>
+                </>
+              )}
+              {forgeTool === 'SUM' &&
+                (numericColumns.length === 0 ? (
+                  <span>Aucune colonne de nombres</span>
+                ) : (
+                  <ColumnSelect
+                    label="Colonne à additionner"
+                    value={pick(form.column, numericColumns)}
+                    options={numericColumns}
+                    onChange={(column) => patchForm({ column })}
+                  />
+                ))}
+              {forgeTool === 'IF' && (
+                <>
+                  <ColumnSelect
+                    label="Colonne à tester"
+                    value={pick(form.column, columns)}
+                    options={columns}
+                    onChange={(column) => patchForm({ column })}
+                  />
+                  <select
+                    aria-label="Comparaison"
+                    value={form.operator}
+                    onChange={(e) => patchForm({ operator: e.target.value as IfOperator })}
+                  >
+                    {Object.entries(IF_OPERATORS).map(([operator, label]) => (
+                      <option key={operator} value={operator}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    aria-label="Valeur à comparer"
+                    placeholder="valeur"
+                    value={form.compare}
+                    onChange={(e) => patchForm({ compare: e.target.value })}
+                  />
+                  <span>alors</span>
+                  <input
+                    aria-label="Valeur si vrai"
+                    value={form.thenValue}
+                    onChange={(e) => patchForm({ thenValue: e.target.value })}
+                  />
+                  <span>sinon</span>
+                  <input
+                    aria-label="Valeur si faux"
+                    value={form.elseValue}
+                    onChange={(e) => patchForm({ elseValue: e.target.value })}
+                  />
+                  <span>dans la colonne</span>
+                  <input
+                    aria-label="Colonne à remplir"
+                    value={form.target}
+                    onChange={(e) => patchForm({ target: e.target.value })}
+                  />
+                  {headers.includes(form.target.trim()) && <span>(sera remplacée)</span>}
+                </>
+              )}
+              {forgeTool === 'GroupBy' && (
+                <>
+                  <ColumnSelect
+                    label="Colonne de regroupement"
+                    value={pick(form.category, columns)}
+                    options={columns}
+                    onChange={(category) => patchForm({ category })}
+                  />
+                  <select
+                    aria-label="Calcul"
+                    value={form.agg}
+                    onChange={(e) => patchForm({ agg: e.target.value as GroupByAgg })}
+                  >
+                    {Object.entries(AGG_LABELS).map(([agg, label]) => (
+                      <option key={agg} value={agg}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                  {form.agg !== 'count' &&
+                    (numericColumns.length === 0 ? (
+                      <span>Aucune colonne de nombres</span>
+                    ) : (
+                      <ColumnSelect
+                        label="Colonne à calculer"
+                        value={pick(form.value, numericColumns)}
+                        options={numericColumns}
+                        onChange={(value) => patchForm({ value })}
+                      />
+                    ))}
+                </>
+              )}
+              <button type="submit" className="primary" data-testid="forge-appliquer">
                 Appliquer
               </button>
-              <button type="button" data-testid="forge-effacer" onClick={clearActiveTool}>
+              <button
+                type="button"
+                data-testid="forge-effacer"
+                onClick={() => {
+                  closeTool()
+                  setStatusMsg(null)
+                }}
+              >
                 Effacer
               </button>
-            </div>
+            </form>
           )}
           <div className="forge-zoom-body">
             <div className="forge-zoom-sheet">
               <div className="lab-toolbar">
                 <div className="file-tabs" role="tablist" aria-label="Feuilles">
-                  {forgeTables.map((f) => (
+                  {sheets.map((f) => (
                     <button
                       key={f.id}
                       type="button"
@@ -762,9 +884,14 @@ export default function Forge() {
                   </button>
                 </div>
               </div>
-              {!active ? (
-                <div className="status-strip">
-                  Aucune Source/Golden — importez un CSV sur le Board ou via Ajouter path/fichier
+              {statusText && (
+                <div className="status-strip" role="status" data-testid="forge-status">
+                  {statusText}
+                </div>
+              )}
+              {!ready ? (
+                <div className="forge-empty" data-testid="forge-empty">
+                  {active ? emptySheetMessage(active) : NO_TABLE}
                 </div>
               ) : (
                 <>
@@ -780,16 +907,13 @@ export default function Forge() {
                     )}
                     <input
                       value={barText}
-                      onChange={(e) => {
-                        setBarText(e.target.value)
-                        barTextRef.current = e.target.value
-                      }}
+                      disabled={!selectedLive}
+                      onChange={(e) => onBarChange(e.target.value)}
                       onKeyDown={onBarKey}
-                      onBlur={onBarBlur}
-                      aria-label="Formula bar"
+                      onBlur={commitDraft}
+                      aria-label="Contenu de la cellule"
                     />
                   </div>
-                  {statusMsg && <div className="status-strip">{statusMsg}</div>}
                   <div
                     className="grid-wrap"
                     ref={gridRef}
@@ -798,7 +922,7 @@ export default function Forge() {
                   >
                     <div className="forge-rowcount" data-testid="forge-rowcount">
                       {filteredCount.toLocaleString('fr-FR')} ligne{filteredCount === 1 ? '' : 's'}
-                      {filteredIndices ? ` (filtrées sur ${rows.length.toLocaleString('fr-FR')})` : ''}
+                      {filteredIndices ? ` sur ${rows.length.toLocaleString('fr-FR')} (aperçu, « Appliquer » pour garder)` : ''}
                     </div>
                     <table
                       className={`sheet${dragging ? ' is-dragging' : ''}${showFilter ? ' has-filter' : ''}`}
@@ -826,7 +950,7 @@ export default function Forge() {
                               onMouseDown={(e) => onColLetterMouseDown(e, ci)}
                               onDoubleClick={(e) => {
                                 e.preventDefault()
-                                doSort(ci, 'asc')
+                                openTool('Sort', label)
                               }}
                             >
                               {label}
@@ -840,13 +964,13 @@ export default function Forge() {
                               <th key={`F-${ci}`}>
                                 <input
                                   className="filter-input"
-                                  placeholder="contains…"
+                                  placeholder="contient…"
                                   value={filters[ci] ?? ''}
                                   onChange={(e) =>
                                     setFilters((prev) => ({ ...prev, [ci]: e.target.value }))
                                   }
                                   onKeyDown={(e) => {
-                                    if (e.key === 'Enter') applyFilters()
+                                    if (e.key === 'Enter') applyTool()
                                   }}
                                 />
                               </th>
@@ -953,7 +1077,7 @@ export default function Forge() {
                               colSpan={Math.max(1, headers.length)}
                               style={{ color: 'var(--muted)', padding: 12 }}
                             >
-                              {headers.length === 0 ? 'Empty table' : 'No rows match filters'}
+                              {headers.length === 0 ? 'Table vide' : filteredIndices ? 'Aucune ligne ne correspond au filtre' : 'Aucune ligne'}
                             </td>
                           </tr>
                         )}
@@ -985,8 +1109,9 @@ export default function Forge() {
                       type="button"
                       className="accept"
                       data-testid="ai-accept"
+                      disabled={!ready}
                       onClick={() => {
-                        setShowFilter(true)
+                        openTool('Filter')
                         setAiJournal(null)
                         pushLog('IA · Filtrer Km > 100 (accepté)')
                         setStatusMsg('Proposition acceptée')

@@ -57,20 +57,6 @@ export function kpiContributingRows(
     return { rowIndices, skippedByColumn, contributingSum: any ? contributingSum : null }
   }
 
-  if (spec.agg === 'count') {
-    const col = spec.column
-    const idx = col ? headers.indexOf(col) : -1
-    const once = onceCounter(headers, col, fanout)
-    for (let i = 1; i < cells.length; i += 1) {
-      if (idx >= 0) {
-        const raw = String(cells[i]![idx] ?? '').trim()
-        if (raw === '' || !once(cells[i]!)) continue
-      }
-      rowIndices.push(i - 1)
-    }
-    return { rowIndices, skippedByColumn, contributingSum: rowIndices.length }
-  }
-
   const idx = headers.indexOf(spec.column ?? '')
   if (idx < 0) {
     return { rowIndices: [], skippedByColumn, contributingSum: null }
@@ -87,6 +73,9 @@ export function kpiContributingRows(
     rowIndices.push(i - 1)
     contributingSum += n
     any = true
+  }
+  if (spec.agg === 'count') {
+    return { rowIndices, skippedByColumn, contributingSum: rowIndices.length }
   }
   return {
     rowIndices,

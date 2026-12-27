@@ -4,9 +4,9 @@ import { validateAiAction } from '../ai/actions.ts'
 import { executeAction } from '../ai/engine.ts'
 import { bytesFromBinaryString, decodeCsvBytes } from '../csv/encoding.ts'
 import { joinAggregateLog, joinFanoutLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
-import { computeKpi, formatMeasure, kpiSkippedWarning } from '../csv/kpi.ts'
+import { computeKpi, formatMeasure, isKpiAgg, kpiSkippedWarning } from '../csv/kpi.ts'
 import { parseCsv } from '../csv/parse.ts'
-import { computeChartSeries } from './charts.ts'
+import { computeChartSeries, isChartKind } from './charts.ts'
 import { executeForge } from './forge.ts'
 import { executeGroupBy } from './groupby.ts'
 import { parseXlsxBytes } from './xlsx.ts'
@@ -120,8 +120,12 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
     }
 
     case 'compute_chart': {
+      if (!isChartKind(request.spec.kind)) {
+        return fail('compute_chart', `Graphique « ${String(request.spec.kind)} » inconnu`, request.cells)
+      }
       const before = rowCount(request.cells)
       const chart = computeChartSeries(request.cells, request.spec, request.fanout)
+      if (chart.reason && before > 0) return fail('compute_chart', chart.reason, request.cells)
       return {
         op: 'compute_chart',
         ok: true,
@@ -144,6 +148,7 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
         },
         request.fanout,
       )
+      if (result.error) return fail('group_by', result.error, request.cells)
       return {
         op: 'group_by',
         ok: true,
@@ -180,6 +185,7 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
         key: joined.key,
         aggregatedRightRows: joined.aggregatedRightRows,
         orphanRightRows: joined.orphanRightRows,
+        unmatchedLeftRows: joined.unmatchedLeftRows,
         beforeRows: before,
         afterRows: after,
         affectedRows: Math.abs(after - before) + joined.orphanRightRows + joined.aggregatedRightRows,
@@ -193,6 +199,22 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
     }
 
     case 'compute_kpi': {
+      if (!isKpiAgg(request.spec.agg)) {
+        return fail('compute_kpi', `Calcul « ${String(request.spec.agg)} » inconnu`, request.cells)
+      }
+      const headers = request.cells[0] ?? []
+      const wanted =
+        request.spec.agg === 'ratio'
+          ? [request.spec.numerator, request.spec.denominator]
+          : [request.spec.column]
+      const absent = wanted.find((column) => !column || !headers.includes(column))
+      if (wanted.includes(undefined) || absent !== undefined) {
+        return fail(
+          'compute_kpi',
+          absent ? `Colonne « ${absent} » introuvable` : 'Aucune colonne choisie',
+          request.cells,
+        )
+      }
       const before = rowCount(request.cells)
       const result = computeKpi(request.cells, request.spec, request.fanout)
       const measure = formatMeasure(result.value, request.spec.agg)
@@ -229,6 +251,7 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
         },
         request.action,
       )
+      if (result.error) return fail('ai_action', result.error, request.cells)
       const after = rowCount(result.cells)
       return {
         op: 'ai_action',

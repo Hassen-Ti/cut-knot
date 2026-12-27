@@ -8,6 +8,58 @@ export type JoinFanout = {
   key: string
   /** Headers of the columns brought in by the join. */
   columns: string[]
+  /**
+   * True when `columns` hold subtotals of groups that share a joined row (cost of A counted
+   * in both « Nord » and « Sud »): each row is right, adding them up is not.
+   */
+  overlap?: true
+}
+
+/** True when the rows of `column` are subtotals that must not be added together. */
+export function isOverlapColumn(column: string | undefined, fanout: JoinFanout[] | undefined): boolean {
+  return column !== undefined && Boolean(fanout?.some((f) => f.overlap && f.columns.includes(column)))
+}
+
+export function overlapReason(column: string): string {
+  return `« ${column} » : ces groupes ne s'additionnent pas`
+}
+
+export const OVERLAP_NOTE = "ces groupes ne s'additionnent pas (une même ligne compte dans plusieurs)"
+
+/** A column rewritten by the user is no longer a copy: every row counts again. */
+export function withoutFanoutColumn(fanout: JoinFanout[] | undefined, column: string): JoinFanout[] {
+  return (fanout ?? [])
+    .map((f) => ({ ...f, columns: f.columns.filter((c) => c !== column) }))
+    .filter((f) => f.columns.length > 0)
+}
+
+/** The join key tells copies apart, so it cannot be rewritten while copies exist. */
+export function isFanoutKey(column: string, fanout: JoinFanout[] | undefined): boolean {
+  return Boolean(fanout?.some((f) => !f.overlap && f.key === column))
+}
+
+/** Why a cell cannot be typed over, or null when it can. `row` is 0-based, header excluded. */
+export function lockedCellReason(
+  cells: string[][],
+  row: number,
+  column: string,
+  fanout: JoinFanout[] | undefined,
+): string | null {
+  if (isFanoutKey(column, fanout)) {
+    return `« ${column} » est la clé de la jointure : modifiez-la dans la source`
+  }
+  const source = fanout?.find((f) => !f.overlap && f.columns.includes(column))
+  if (!source) return null
+  const keyIdx = (cells[0] ?? []).indexOf(source.key)
+  const key = (cells[row + 1]?.[keyIdx] ?? '').trim()
+  if (keyIdx < 0 || key === '') return null
+  let copies = 0
+  for (let i = 1; i < cells.length; i += 1) {
+    if ((cells[i]![keyIdx] ?? '').trim() === key) copies += 1
+  }
+  return copies > 1
+    ? `Valeur recopiée sur ${copies} lignes par la jointure : modifiez-la dans la source`
+    : null
 }
 
 /**
@@ -21,7 +73,11 @@ export function onceCounter(
   fanout: JoinFanout[] | undefined,
 ): (row: string[], scope?: string) => boolean {
   const source = fanout?.find(
-    (entry) => column !== undefined && entry.columns.includes(column) && headers.includes(entry.key),
+    (entry) =>
+      !entry.overlap &&
+      column !== undefined &&
+      entry.columns.includes(column) &&
+      headers.includes(entry.key),
   )
   if (!source) return () => true
   const keyIdx = headers.indexOf(source.key)

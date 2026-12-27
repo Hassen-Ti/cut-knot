@@ -2,12 +2,16 @@ import { Link } from 'react-router-dom'
 import { Footer, Shell3, WhatIveDone } from '../components/Shell'
 import { useWorkspace } from '../workspace/useWorkspace.ts'
 
+/** The whole table is read in Forge: drawing every row here would freeze the page. */
+const MAX_ROWS = 200
+
 export default function Golden() {
   const { items, log } = useWorkspace()
-  const golden = items.find((it) => it.type === 'golden' && it.cells && it.cells.length > 0)
+  const golden =
+    items.find((it) => it.type === 'golden' && it.cells?.length) ?? items.find((it) => it.type === 'golden')
   const cells = golden?.cells ?? []
   const headers = cells[0] ?? []
-  const rows = cells.slice(1)
+  const rows = cells.slice(1, MAX_ROWS + 1)
   const widItems = log.slice(0, 8).map((entry) => ({ t: entry.t, a: entry.a }))
 
   return (
@@ -21,14 +25,19 @@ export default function Golden() {
             ) : (
               <span className="chip">Aucune Golden</span>
             )}
+            {cells.length - 1 > rows.length && (
+              <span className="chip">
+                {MAX_ROWS} premières lignes sur {(cells.length - 1).toLocaleString('fr-FR')}
+              </span>
+            )}
           </div>
           <div className="grid-wrap">
             <table className="sheet">
               <thead>
                 <tr>
                   <th className="corner" />
-                  {headers.map((h) => (
-                    <th key={h}>{h}</th>
+                  {headers.map((h, ci) => (
+                    <th key={ci}>{h}</th>
                   ))}
                 </tr>
               </thead>
@@ -45,7 +54,7 @@ export default function Golden() {
                   <tr>
                     <td className="rownum">—</td>
                     <td colSpan={Math.max(1, headers.length)} style={{ color: 'var(--muted)', padding: 12 }}>
-                      Connectez des Sources sur le Board, ou transformez-les dans Forge
+                      {golden?.error ?? 'Reliez une ou deux Sources à une Golden sur le Board'}
                     </td>
                   </tr>
                 )}

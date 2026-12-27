@@ -12,6 +12,7 @@ import {
 } from 'react'
 import { Link, NavLink, useLocation } from 'react-router-dom'
 import { Panel, Group, Separator } from 'react-resizable-panels'
+import { undoableEntries } from '../workspace/store.ts'
 
 /** Board tools for drag-and-drop data flow canvas. */
 export const BOARD_TOOLS = ['Select', 'Arrow', 'Source', 'Golden', 'KPI', 'Chart'] as const
@@ -354,10 +355,11 @@ export function WhatIveDone({
       {!journal && <div className="wid-day">{day}</div>}
       <ul className={`wid-list${journal ? ' journal-list' : ''}`}>
         {(() => {
-          const latestUndoId = items.find((x) => onUndo && x.id && (x.state ?? 'done') === 'done')?.id
+          const undoable = new Set(onUndo ? undoableEntries() : [])
+          const latestUndoId = items.find((x) => x.id && undoable.has(x.id))?.id
           return items.map((x, i) => {
             const state = x.state ?? 'done'
-            const canUndo = Boolean(onUndo && x.id && state === 'done')
+            const canUndo = Boolean(x.id && undoable.has(x.id))
             const isLatestUndo = Boolean(canUndo && x.id && x.id === latestUndoId)
             return (
               <li

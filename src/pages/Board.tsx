@@ -11,6 +11,7 @@ import {
 import { Link, useNavigate } from 'react-router-dom'
 import { applyCsvToSource, markSourceAndGoldensStale } from '../board/compute.ts'
 import {
+  droppedCsvFiles,
   loadedCsvFromFile,
   openTextFile,
   pickCsvFile,
@@ -21,17 +22,21 @@ import {
 import {
   CHART_H,
   CHART_W,
+  CHIP_H,
   EMPTY_SOURCE_LABEL,
   KPI_H,
   KPI_W,
   MAX_SOURCES,
+  MINI_PREVIEW_ROWS,
   ZOOM_STEP,
   bezierConnectorPath,
   canvasPoint,
   clampZoom,
-  goldenChipLabel,
+  chipWidth,
+  fileBaseName,
   goldenDims,
-  inboundGolden,
+  connectorRefusal,
+  inboundSheet,
   isEditableType,
   isToggleable,
   miniPreviewColumns,
@@ -56,14 +61,13 @@ import {
   type BoardToolName,
   type ToolName,
 } from '../components/Shell'
-import { ChartSvg } from '../components/ChartSvg'
+import { ChartBoundary, ChartSvg } from '../components/ChartSvg'
 import { KPI_AGG_LABELS, KPI_AGGS, isKpiAgg, numericColumnNames, parseCsv } from '../csv/index.ts'
 import { AiProposal } from '../components/AiProposal'
 import type { AiAction } from '../ai/actions'
 import {
   CHART_KIND_LABELS,
   CHART_KINDS,
-  chartKindIndex,
   engineDispatch,
   exportGoldenCsv,
   exportKpiSummaryCsv,
@@ -71,13 +75,19 @@ import {
   kpiContributingRows,
   type ChartKind,
 } from '../engine/index.ts'
+import { PICKER_CHART_KINDS } from '../engine/charts.ts'
 import {
   allocId,
   applyWorkspaceConnectors,
   applyWorkspaceItems,
+  beginUndoable,
   getWorkspace,
+  hasUnsavedWork,
+  markProjectSaved,
   resetWorkspace,
   setWorkspaceItemsRaw,
+  undoLast,
+  undoableEntries,
 } from '../workspace/store.ts'
 import { useWorkspace } from '../workspace/useWorkspace.ts'
 
@@ -111,8 +121,130 @@ function cellClass(header: string, value: string): string {
   return parts.join(' ')
 }
 
-function makeSource(x: number, y: number, alt: boolean): BoardItem {
-  const dims = sourceDims('chip', EMPTY_SOURCE_LABEL)
+const PROJECT_FILTERS = [
+  { name: 'Cut Knot', extensions: ['cutknot'] },
+  { name: 'Tous les fichiers', extensions: ['*'] },
+]
+
+const ITEM_CREATED: Record<Exclude<ItemType, 'arrow'>, string> = {
+  source: 'Source ajoutée',
+  golden: 'Golden ajoutée',
+  kpi: 'KPI ajouté',
+  chart: 'Graphe ajouté',
+}
+
+const plural = (n: number, one: string, many: string) => `${n} ${n > 1 ? many : one}`
+
+const shortList = (names: string[]) =>
+  names.length > 5 ? `${names.slice(0, 5).join(', ')} et ${names.length - 5} autres` : names.join(', ')
+
+/** First free place going down from (x, y), so that new blocks never cover existing ones. */
+function freeSpot(items: BoardItem[], x: number, y: number, w: number, h: number) {
+  let top = y
+  while (items.some((it) => rectsIntersect({ x, y: top, w, h: h + 16 }, it))) top += CHIP_H + 20
+  return { x, y: top }
+}
+
+/** What an arrow really does, or nothing when it feeds nothing yet. */
+function connectorLabel(from: BoardItem, to: BoardItem, items: BoardItem[], connectors: Connector[]) {
+  if (to.type === 'golden') {
+    return from.type === 'source' && to.joinReport ? `Jointure · ${to.joinReport.key}` : ''
+  }
+  if (inboundSheet(to.id, items, connectors)?.id !== from.id) return ''
+  if (to.type === 'kpi') return to.kpiAgg && to.measure !== '—' ? KPI_AGG_LABELS[to.kpiAgg] : ''
+  if (to.type !== 'chart' || !to.chartSeries?.labels.length) return ''
+  return to.chartKind === 'histogram' ? (to.chartValueColumn ?? '') : `Par ${to.chartCategoryColumn ?? '…'}`
+}
+
+function kpiRows(item: BoardItem, sheet: BoardItem | undefined): number[] {
+  if (!sheet?.cells || !item.kpiAgg || item.measure === '—') return []
+  return kpiContributingRows(
+    sheet.cells,
+    {
+      agg: item.kpiAgg,
+      column: item.kpiColumn,
+      numerator: item.kpiNumerator,
+      denominator: item.kpiDenominator,
+    },
+    sheet.joinFanout,
+  ).rowIndices
+}
+
+/** A saved column that left the sheet stays visible, marked as missing. */
+function ColumnSelect({
+  label,
+  value,
+  columns,
+  onPick,
+}: {
+  label: string
+  value: string | undefined
+  columns: string[]
+  onPick: (column: string) => void
+}) {
+  return (
+    <select aria-label={label} title={label} value={value ?? ''} onChange={(ev) => onPick(ev.target.value)}>
+      <option value="" disabled>
+        {label}
+      </option>
+      {value && !columns.includes(value) && (
+        <option value={value} disabled>
+          {value} (absente)
+        </option>
+      )}
+      {columns.map((col, i) => (
+        <option key={i} value={col}>
+          {col}
+        </option>
+      ))}
+    </select>
+  )
+}
+
+/** Why a Golden is empty, or what its join did. */
+function GoldenStatus({ item }: { item: BoardItem }) {
+  if (item.error) {
+    return (
+      <div className="board-source-error" data-testid="golden-error">
+        {item.error}
+      </div>
+    )
+  }
+  if (!item.cells) return <div className="board-golden-hint">Reliez une ou deux Sources</div>
+  const report = item.joinReport
+  if (!report) return null
+  return (
+    <div className="board-join-report" data-testid="join-report">
+      <span title="Toutes ses lignes sont gardées">Table principale : {report.main}</span>
+      <span title={`Colonne qui relie « ${report.main} » et « ${report.other} »`}>Clé : {report.key}</span>
+      {report.duplicates > 0 && (
+        <span title={`Lignes de « ${report.other} » qui avaient la même clé`}>
+          {plural(report.duplicates, 'ligne à clé en double additionnée', 'lignes à clé en double additionnées')}
+        </span>
+      )}
+      <span data-testid="zero-loss">
+        <span title={`Lignes de « ${report.main} » sans ligne correspondante dans « ${report.other} »`}>
+          {report.unmatched} sans correspondance
+        </span>
+        {' · '}
+        <span title={`Lignes de « ${report.other} » que « ${report.main} » n'utilise pas`}>
+          {plural(report.unused, 'non utilisée', 'non utilisées')}
+        </span>
+      </span>
+      {item.fanoutWarning && (
+        <span
+          className="is-warning"
+          title={`Une ligne de « ${report.other} » sert à plusieurs lignes de « ${report.main} » ; les calculs ne la comptent qu'une fois`}
+        >
+          Clé répétée : valeurs recopiées, comptées une fois
+        </span>
+      )}
+    </div>
+  )
+}
+
+function makeSource(x: number, y: number, alt: boolean, text = EMPTY_SOURCE_LABEL): BoardItem {
+  const dims = sourceDims('chip', text)
   return {
     id: allocId('s'),
     type: 'source',
@@ -120,7 +252,7 @@ function makeSource(x: number, y: number, alt: boolean): BoardItem {
     y: snap(y, alt),
     w: dims.w,
     h: dims.h,
-    text: EMPTY_SOURCE_LABEL,
+    text,
     view: 'chip',
   }
 }
@@ -154,6 +286,13 @@ function makeKpi(x: number, y: number, alt: boolean): BoardItem {
   }
 }
 
+function makeItem(type: ItemType, x: number, y: number, alt = false): BoardItem {
+  if (type === 'golden') return makeGolden(x, y, alt)
+  if (type === 'kpi') return makeKpi(x, y, alt)
+  if (type === 'chart') return makeChart(x, y, alt)
+  return makeSource(x, y, alt)
+}
+
 function makeChart(x: number, y: number, alt: boolean): BoardItem {
   return {
     id: allocId('ch'),
@@ -182,7 +321,6 @@ export default function Board() {
     provenanceRows,
     exportJson,
     importJson,
-    beginUndoable,
   } = useWorkspace()
   const navigate = useNavigate()
   const setHeaderActions = useHeaderActions()
@@ -194,6 +332,9 @@ export default function Board() {
   const [spaceDown, setSpaceDown] = useState(false)
   const [zoom, setZoom] = useState(1)
   const [dropTargetId, setDropTargetId] = useState<string | 'canvas' | null>(null)
+  const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null)
+  /** Cards grow with their content: arrows use the height on screen, not the saved one. */
+  const [heights, setHeights] = useState<Record<string, number>>({})
   const [aiUnconfigured, setAiUnconfigured] = useState(false)
   const [aiProposal, setAiProposal] = useState<{
     response: { proposal: unknown; deterministic: boolean; unconfigured?: boolean }
@@ -209,6 +350,8 @@ export default function Board() {
     origScrollTop: number
     origins: Record<string, { x: number; y: number }>
     moved: boolean
+    /** Undo point already taken for this drag. */
+    logged?: boolean
     count: number
     connectorId?: string
     end?: 'from' | 'to'
@@ -218,6 +361,10 @@ export default function Board() {
   zoomRef.current = zoom
   const pendingScrollRef = useRef<{ left: number; top: number } | null>(null)
   const editRef = useRef<HTMLDivElement>(null)
+  const editStartRef = useRef('')
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  /** One save / open / export at a time. */
+  const fileBusyRef = useRef(false)
   const clickToggleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const itemsRef = useRef(items)
   itemsRef.current = items
@@ -251,19 +398,148 @@ export default function Board() {
     [syncRefsFromStore],
   )
 
+  /** Errors stay until dismissed; the rest fades out. */
+  const notify = useCallback(
+    (text: string, error = false) => {
+      setMessage({ text, error })
+      if (error) pushLog(text)
+    },
+    [pushLog],
+  )
+
+  useEffect(() => {
+    if (!message || message.error) return
+    const timer = setTimeout(() => setMessage(null), 6000)
+    return () => clearTimeout(timer)
+  }, [message])
+
+  const addItem = useCallback(
+    (type: Exclude<ItemType, 'arrow'>, x: number, y: number, alt = false) => {
+      beginUndoable(ITEM_CREATED[type])
+      const item = makeItem(type, x, y, alt)
+      applyItems([...itemsRef.current, item])
+      return item.id
+    },
+    [applyItems],
+  )
+
+  const patchItem = useCallback(
+    (label: string, id: string, patch: (item: BoardItem) => Partial<BoardItem>) => {
+      beginUndoable(label)
+      applyItems(itemsRef.current.map((item) => (item.id === id ? { ...item, ...patch(item) } : item)))
+    },
+    [applyItems],
+  )
+
+  /** Shows why a Golden just became unusable; the reason also stays on its card. */
+  const notifyGolden = useCallback(
+    (id: string) => {
+      const golden = itemsRef.current.find((it) => it.id === id)
+      if (golden?.type === 'golden' && golden.error) notify(golden.error)
+    },
+    [notify],
+  )
+
+  /** Returns the id of the new arrow, or of the one that already links these blocks. */
+  const connect = useCallback(
+    (fromId: string, toId: string): string => {
+      const refusal = connectorRefusal(connectorsRef.current, fromId, toId)
+      if (refusal) {
+        notify(refusal)
+        return connectorsRef.current.find((c) => c.fromId === fromId && c.toId === toId)?.id ?? ''
+      }
+      beginUndoable('Flèche ajoutée')
+      const id = allocId('c')
+      applyConnectors([...connectorsRef.current, { id, type: 'connector', fromId, toId }])
+      notifyGolden(toId)
+      return id
+    },
+    [applyConnectors, notify, notifyGolden],
+  )
+
+  const retarget = useCallback(
+    (id: string, from?: string, to?: string) => {
+      const arrow = connectorsRef.current.find((c) => c.id === id)
+      if (!arrow) return
+      const fromId = from ?? arrow.fromId
+      const toId = to ?? arrow.toId
+      if (fromId === arrow.fromId && toId === arrow.toId) return
+      const refusal = connectorRefusal(connectorsRef.current, fromId, toId, id)
+      if (refusal) {
+        notify(refusal)
+        return
+      }
+      beginUndoable('Flèche déplacée')
+      applyConnectors(connectorsRef.current.map((c) => (c.id === id ? { ...c, fromId, toId } : c)))
+      notifyGolden(toId)
+    },
+    [applyConnectors, notify, notifyGolden],
+  )
+
+  const undoAction = useCallback(() => {
+    const last = getWorkspace().log.find((entry) => entry.id === undoableEntries()[0])
+    dragRef.current = null
+    if (!undoLast()) {
+      notify('Rien à annuler')
+      return
+    }
+    syncRefsFromStore()
+    notify(last ? `Annulé : ${last.a}` : 'Annulé')
+  }, [notify, syncRefsFromStore])
+
   const applyCsv = useCallback(
     (id: string, loaded: LoadedCsv) => {
-      applyItems(
-        itemsRef.current.map((item) => (item.id === id ? applyCsvToSource(item, loaded) : item)),
+      patchItem(`Import « ${loaded.name} »`, id, (item) =>
+        applyCsvToSource(item, loaded),
       )
-      if (loaded.error) {
-        pushLog(`Erreur « ${loaded.name} »`)
-      } else {
-        pushLog(`Import « ${loaded.name} »`)
-      }
+      if (loaded.error) notify(`« ${loaded.name} » : ${loaded.error}`, true)
     },
-    [applyItems, pushLog],
+    [patchItem, notify],
   )
+
+  /** One Source per file, in a single undo step. `replaceId`: Source that takes the first file. */
+  const importFiles = async (files: File[], x: number, y: number, replaceId?: string) => {
+    const supported = droppedCsvFiles(files)
+    const loaded: LoadedCsv[] = []
+    if (supported.length > 0) setMessage({ text: 'Lecture en cours…', error: false })
+    const room = MAX_SOURCES - sourceCount(itemsRef.current) + (replaceId ? 1 : 0)
+    for (const file of supported.slice(0, Math.max(0, room))) loaded.push(await loadedCsvFromFile(file))
+
+    let next = itemsRef.current
+    const imported: string[] = []
+    const ids: string[] = []
+    for (const [index, csv] of loaded.entries()) {
+      const target = index === 0 ? next.find((it) => it.id === replaceId) : undefined
+      // The Board may have changed while the files were read.
+      if (!target && sourceCount(next) >= MAX_SOURCES) break
+      imported.push(csv.name)
+      if (target) {
+        next = next.map((it) => (it.id === target.id ? applyCsvToSource(it, csv) : it))
+        ids.push(target.id)
+        continue
+      }
+      const spot = freeSpot(next, x, y, chipWidth(csv.name), CHIP_H)
+      const item = applyCsvToSource(makeSource(spot.x, spot.y, false, csv.name), csv)
+      next = [...next, item]
+      ids.push(item.id)
+    }
+    if (ids.length > 0) {
+      beginUndoable(imported.length === 1 ? `Import « ${imported[0]} »` : `Import de ${imported.length} fichiers`)
+      applyItems(next)
+      setSelectedIds(ids)
+    }
+
+    const problems = loaded
+      .slice(0, imported.length)
+      .filter((csv) => csv.error)
+      .map((csv) => `« ${csv.name} » : ${csv.error}`)
+    const unsupported = files.filter((file) => !supported.includes(file)).map((file) => file.name)
+    if (unsupported.length > 0) problems.push(`Ignoré, ni CSV ni XLSX : ${shortList(unsupported)}`)
+    const over = supported.slice(imported.length).map((file) => file.name)
+    if (over.length > 0) problems.push(`Ignoré, ${MAX_SOURCES} Sources au maximum : ${shortList(over)}`)
+    if (problems.length > 0) notify(problems.join('\n'), true)
+    else setMessage(null)
+  }
 
   const chooseCsv = useCallback(
     async (id: string) => {
@@ -303,13 +579,39 @@ export default function Board() {
         api.watchFile(filePath, () => {
           applyItems(markSourceAndGoldensStale(itemsRef.current, connectorsRef.current, sourceId))
           pushLog('Fichier modifié')
+          notify(`« ${fileBaseName(filePath)} » a changé sur le disque`)
         }),
       )
     }
     return () => {
       for (const stop of stops) stop()
     }
-  }, [sourceWatchKey, pushLog, applyItems])
+  }, [sourceWatchKey, pushLog, notify, applyItems])
+
+  useEffect(() => {
+    if (editingId && editRef.current) {
+      editStartRef.current = editRef.current.textContent ?? ''
+      editRef.current.focus()
+      const range = document.createRange()
+      range.selectNodeContents(editRef.current)
+      const sel = window.getSelection()
+      sel?.removeAllRanges()
+      sel?.addRange(range)
+    }
+  }, [editingId])
+
+  const commitEdit = useCallback(() => {
+    const typed = editRef.current?.textContent ?? ''
+    setEditingId(null)
+    if (!editingId || !editRef.current || typed === editStartRef.current) return
+    const text = typed.trim() || '…'
+    patchItem(`Renommé « ${text.slice(0, 28)} »`, editingId, (it) => {
+      if (it.view === 'apercu') return { text }
+      if (it.type === 'source') return { text, w: sourceDims('chip', text).w }
+      if (it.type === 'golden') return { text, w: goldenDims('chip', text).w }
+      return { text }
+    })
+  }, [editingId, patchItem])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -326,6 +628,20 @@ export default function Board() {
         setSpaceDown(true)
         return
       }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+        const letter = e.key.toLowerCase()
+        if (letter === 's') {
+          e.preventDefault()
+          commitEdit()
+          void actionsRef.current.save()
+          return
+        }
+        if (letter === 'z' && !typing) {
+          e.preventDefault()
+          undoAction()
+          return
+        }
+      }
       if (typing) return
       const key = e.key.length === 1 ? e.key.toUpperCase() : e.key
       const toolHit = (BOARD_TOOLS as readonly string[]).find(
@@ -341,15 +657,17 @@ export default function Board() {
         const ids = selectedRef.current
         if (!ids.length) return
         const idSet = new Set(ids)
-        applyConnectors(
-          connectorsRef.current.filter(
-            (c) => !idSet.has(c.id) && !idSet.has(c.fromId) && !idSet.has(c.toId),
-          ),
+        const known = [...itemsRef.current, ...connectorsRef.current].filter((row) => idSet.has(row.id))
+        if (!known.length) return
+        beginUndoable(plural(known.length, 'élément supprimé', 'éléments supprimés'))
+        const keptItems = itemsRef.current.filter((it) => !idSet.has(it.id))
+        const keptArrows = connectorsRef.current.filter(
+          (c) => !idSet.has(c.id) && !idSet.has(c.fromId) && !idSet.has(c.toId),
         )
-        applyItems(itemsRef.current.filter((it) => !idSet.has(it.id)))
+        if (keptItems.length < itemsRef.current.length) applyItems(keptItems)
+        if (keptArrows.length < connectorsRef.current.length) applyConnectors(keptArrows)
         setSelectedIds([])
         setConnectorDraft(null)
-        pushLog(ids.length === 1 ? 'Deleted 1 item' : `Deleted ${ids.length} items`)
       }
       if (e.key === 'Escape') {
         setSelectedIds([])
@@ -366,56 +684,19 @@ export default function Board() {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
     }
-  }, [editingId, pushLog, applyItems, applyConnectors])
-
-  useEffect(() => {
-    if (editingId && editRef.current) {
-      editRef.current.focus()
-      const range = document.createRange()
-      range.selectNodeContents(editRef.current)
-      const sel = window.getSelection()
-      sel?.removeAllRanges()
-      sel?.addRange(range)
-    }
-  }, [editingId])
-
-  const commitEdit = useCallback(() => {
-    if (!editingId || !editRef.current) {
-      setEditingId(null)
-      return
-    }
-    const text = (editRef.current.textContent ?? '').trim() || '…'
-    const id = editingId
-    setWorkspaceItemsRaw(
-      itemsRef.current.map((it) => {
-        if (it.id !== id) return it
-        if (it.type === 'source' && it.view !== 'apercu') {
-          const dims = sourceDims('chip', text)
-          return { ...it, text, w: dims.w, h: dims.h }
-        }
-        if (it.type === 'golden' && it.view !== 'apercu') {
-          const dims = goldenDims('chip', text)
-          return { ...it, text, w: dims.w, h: dims.h }
-        }
-        return { ...it, text }
-      }),
-    )
-    syncRefsFromStore()
-    setEditingId(null)
-    pushLog(`Edited “${text.slice(0, 28)}”`)
-  }, [editingId, pushLog, syncRefsFromStore])
+  }, [editingId, commitEdit, undoAction, applyItems, applyConnectors])
 
   const handleAiQuery = useCallback(async (query: string, sourceId?: string) => {
     const api = window.cutknot?.ai
     if (!api) {
-      pushLog('AI non disponible (mode web)')
+      notify('IA non disponible dans le navigateur', true)
       setAiUnconfigured(true)
       return
     }
 
     const sources = items.filter((it) => it.type === 'source' && it.cells && it.cells.length > 0)
     if (sources.length === 0) {
-      pushLog('Aucune Source avec données')
+      notify('Aucune Source avec des données', true)
       return
     }
 
@@ -427,7 +708,7 @@ export default function Board() {
     const headers = primary.cells?.[0] ?? []
 
     try {
-      pushLog(`Demande AI: ${query}`, 'current')
+      pushLog(`Demande IA : ${query}`, 'current')
       const response = await api.run({
         userMessage: query,
         availableColumns: headers,
@@ -442,83 +723,19 @@ export default function Board() {
       setAiUnconfigured(false)
       setAiProposal({ response, availableColumns: headers, targetSourceId: primary.id })
     } catch (error) {
-      pushLog(`Erreur AI: ${String(error)}`)
+      notify(`Erreur IA : ${error instanceof Error ? error.message : String(error)}`, true)
     }
-  }, [items, pushLog, selectedIds])
+  }, [items, pushLog, notify, selectedIds])
 
-  const handleAiAccept = useCallback((action: AiAction) => {
-    if (!aiProposal) return
-    const target = items.find((it) => it.id === aiProposal.targetSourceId && it.type === 'source')
-    if (!target?.cells) {
-      pushLog('Source cible introuvable')
-      setAiProposal(null)
-      return
-    }
-
-    const otherSources = items.filter(
-      (it) => it.type === 'source' && it.id !== target.id && it.cells && it.cells.length > 0,
-    )
-    const right = action.type === 'join' ? otherSources[0] : undefined
-    const result = engineDispatch({
-      op: 'ai_action',
-      cells: target.cells,
-      fanout: target.joinFanout,
-      rightCells: right?.cells,
-      rightSourceName: right?.text,
-      action,
-    })
-    if (!result.ok || result.op !== 'ai_action') {
-      pushLog(result.log)
-      setAiProposal(null)
-      return
-    }
-
-    beginUndoable(
-      `${result.log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
-    )
-    let nextItems = items.map((item) =>
-      item.id === target.id
-        ? { ...item, cells: result.cells, joinFanout: result.fanout ?? item.joinFanout }
-        : item,
-    )
-
-    if (result.kpi) {
-      const kpiItem = makeKpi(target.x + 220, target.y + 40, false)
-      kpiItem.text = result.kpi.title
-      kpiItem.measure = result.kpi.measure
-      kpiItem.kpiReady = true
-      kpiItem.kpiAgg = result.kpi.agg
-      kpiItem.kpiColumn = result.kpi.column
-      kpiItem.kpiNumerator = result.kpi.numerator
-      kpiItem.kpiDenominator = result.kpi.denominator
-      kpiItem.kpiSkippedWarning = result.kpi.skippedWarning
-      nextItems = [...nextItems, kpiItem]
-    }
-
-    applyItems(nextItems)
-    if (result.orphanLog) pushLog(result.orphanLog)
-    if (result.fanoutLog) pushLog(result.fanoutLog)
-    setAiProposal(null)
-  }, [aiProposal, items, pushLog, applyItems, beginUndoable])
-
-  const handleAiRefuse = useCallback(() => {
-    pushLog('Proposition AI refusée')
-    setAiProposal(null)
-  }, [pushLog])
-
-  const acceptSimulatedProposal = useCallback(
+  /** Runs an accepted proposal. Throws the engine's message when nothing was done. */
+  const applyAiAction = useCallback(
     (sourceId: string, action: AiAction) => {
       const target = itemsRef.current.find((it) => it.id === sourceId && it.type === 'source')
-      if (!target?.cells) throw new Error('target source missing')
-      setAiProposal({
-        response: { proposal: action, deterministic: true },
-        availableColumns: target.cells[0] ?? [],
-        targetSourceId: sourceId,
-      })
-      const otherSources = itemsRef.current.filter(
-        (it) => it.type === 'source' && it.id !== sourceId && it.cells && it.cells.length > 0,
-      )
-      const right = action.type === 'join' ? otherSources[0] : undefined
+      if (!target?.cells) throw new Error('Source introuvable ou vide')
+      const right =
+        action.type === 'join'
+          ? itemsRef.current.find((it) => it.type === 'source' && it.id !== sourceId && it.cells?.length)
+          : undefined
       const result = engineDispatch({
         op: 'ai_action',
         cells: target.cells,
@@ -527,33 +744,40 @@ export default function Board() {
         rightSourceName: right?.text,
         action,
       })
-      if (!result.ok || result.op !== 'ai_action') {
-        throw new Error(result.log)
-      }
-      let nextItems = itemsRef.current.map((item) =>
-        item.id === sourceId
-          ? { ...item, cells: result.cells, joinFanout: result.fanout ?? item.joinFanout }
-          : item,
-      )
-      if (result.kpi) {
-        const kpiItem = makeKpi(target.x + 220, target.y + 40, false)
-        kpiItem.text = result.kpi.title
-        kpiItem.measure = result.kpi.measure
-        kpiItem.kpiReady = true
-        kpiItem.kpiAgg = result.kpi.agg
-        kpiItem.kpiColumn = result.kpi.column
-        kpiItem.kpiNumerator = result.kpi.numerator
-        kpiItem.kpiDenominator = result.kpi.denominator
-        kpiItem.kpiSkippedWarning = result.kpi.skippedWarning
-        nextItems = [...nextItems, kpiItem]
-      }
-      applyItems(nextItems)
-      if (result.orphanLog) pushLog(result.orphanLog)
-      if (result.fanoutLog) pushLog(result.fanoutLog)
-      pushLog(
+      if (!result.ok || result.op !== 'ai_action') throw new Error(result.log)
+
+      beginUndoable(
         `${result.log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
       )
-      setAiProposal(null)
+      if (result.kpi) {
+        const { title, agg, column, numerator, denominator } = result.kpi
+        const spot = freeSpot(itemsRef.current, target.x + target.w + 80, target.y, KPI_W, KPI_H)
+        const kpi: BoardItem = {
+          ...makeKpi(spot.x, spot.y, false),
+          text: title,
+          kpiReady: true,
+          kpiAgg: agg,
+          kpiColumn: column,
+          kpiNumerator: numerator,
+          kpiDenominator: denominator,
+        }
+        // Arrow first: a KPI that is not linked yet would log « Reliez ce bloc ».
+        applyConnectors([
+          ...connectorsRef.current,
+          { id: allocId('c'), type: 'connector', fromId: sourceId, toId: kpi.id },
+        ])
+        applyItems([...itemsRef.current, kpi])
+      } else {
+        applyItems(
+          itemsRef.current.map((item) =>
+            item.id === sourceId
+              ? { ...item, cells: result.cells, joinFanout: result.fanout ?? item.joinFanout }
+              : item,
+          ),
+        )
+      }
+      if (result.orphanLog) pushLog(result.orphanLog)
+      if (result.fanoutLog) pushLog(result.fanoutLog)
       return {
         beforeRows: result.beforeRows,
         afterRows: result.afterRows,
@@ -561,8 +785,26 @@ export default function Board() {
         measure: result.kpi?.measure,
       }
     },
-    [applyItems, pushLog],
+    [applyItems, applyConnectors, pushLog],
   )
+
+  const handleAiAccept = useCallback(
+    (action: AiAction) => {
+      if (!aiProposal) return
+      setAiProposal(null)
+      try {
+        applyAiAction(aiProposal.targetSourceId, action)
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), true)
+      }
+    },
+    [aiProposal, applyAiAction, notify],
+  )
+
+  const handleAiRefuse = useCallback(() => {
+    pushLog('Proposition IA refusée')
+    setAiProposal(null)
+  }, [pushLog])
 
   const applyZoomAt = useCallback((next: number, clientX?: number, clientY?: number) => {
     const canvas = canvasRef.current
@@ -663,13 +905,13 @@ export default function Board() {
         setSelectedIds([item.id])
         return
       }
-      if (connectorDraft === item.id) return
-      const id = allocId('c')
-      applyConnectors([...connectorsRef.current, { id, type: 'connector', fromId: connectorDraft, toId: item.id }])
+      const known = connectorsRef.current.length
+      const id = connect(connectorDraft, item.id)
+      // Refused: the message says why, and another target can still be picked.
+      if (connectorsRef.current.length === known) return
       setConnectorDraft(null)
       setSelectedIds([id])
       setTool('Select')
-      pushLog('Created connector')
       return
     }
 
@@ -774,18 +1016,24 @@ export default function Board() {
     const dx = (e.clientX - d.startX) / z
     const dy = (e.clientY - d.startY) / z
     if (Math.abs(e.clientX - d.startX) > 2 || Math.abs(e.clientY - d.startY) > 2) d.moved = true
+    if (!d.moved) return
     const disableSnap = e.altKey
-    setWorkspaceItemsRaw(
-      itemsRef.current.map((it) => {
-        const o = d.origins[it.id]
-        if (!o) return it
-        return {
-          ...it,
-          x: snap(o.x + dx, disableSnap),
-          y: snap(o.y + dy, disableSnap),
-        }
-      }),
-    )
+    let changed = false
+    const next = itemsRef.current.map((it) => {
+      const o = d.origins[it.id]
+      if (!o) return it
+      const x = snap(o.x + dx, disableSnap)
+      const y = snap(o.y + dy, disableSnap)
+      if (x === it.x && y === it.y) return it
+      changed = true
+      return { ...it, x, y }
+    })
+    if (!changed) return
+    if (!d.logged) {
+      d.logged = true
+      beginUndoable(plural(d.count, 'bloc déplacé', 'blocs déplacés'))
+    }
+    setWorkspaceItemsRaw(next)
     syncRefsFromStore()
   }
 
@@ -795,7 +1043,7 @@ export default function Board() {
     const p = canvasPoint(canvas, clientX, clientY, zoomRef.current)
     const hit = [...itemsRef.current]
       .reverse()
-      .find((it) => rectsIntersect({ x: p.x, y: p.y, w: 1, h: 1 }, { x: it.x, y: it.y, w: it.w, h: it.h }))
+      .find((it) => rectsIntersect({ x: p.x, y: p.y, w: 1, h: 1 }, { x: it.x, y: it.y, w: it.w, h: heights[it.id] ?? it.h }))
     return hit
   }
 
@@ -807,15 +1055,8 @@ export default function Board() {
     if (d.mode === 'retarget' && d.connectorId && d.end) {
       const hit = itemAtPoint(e.clientX, e.clientY)
       if (hit) {
-        applyConnectors(
-          connectorsRef.current.map((c) => {
-            if (c.id !== d.connectorId) return c
-            if (d.end === 'from' && hit.id !== c.toId) return { ...c, fromId: hit.id }
-            if (d.end === 'to' && hit.id !== c.fromId) return { ...c, toId: hit.id }
-            return c
-          }),
-        )
-        pushLog('Flèche déplacée')
+        if (d.end === 'from') retarget(d.connectorId, hit.id)
+        else retarget(d.connectorId, undefined, hit.id)
       }
       dragRef.current = null
       return
@@ -844,8 +1085,6 @@ export default function Board() {
         setSelectedIds([])
       }
       setMarquee(null)
-    } else if (d.mode === 'move' && d.moved) {
-      pushLog(d.count === 1 ? 'Moved 1 item' : `Moved ${d.count} items`)
     } else if (d.mode === 'move' && !d.moved) {
       const ids = Object.keys(d.origins)
       if (ids.length === 1) {
@@ -909,24 +1148,14 @@ export default function Board() {
     const p = canvasPoint(canvas, e.clientX, e.clientY, zoomRef.current)
 
     if (tool === 'Source' || tool === 'Golden' || tool === 'KPI' || tool === 'Chart') {
-      const type: ItemType =
+      const type =
         tool === 'Source' ? 'source' : tool === 'Golden' ? 'golden' : tool === 'KPI' ? 'kpi' : 'chart'
       if (type === 'source' && sourceCount(items) >= MAX_SOURCES) {
-        pushLog('10 sources max')
+        notify(`${MAX_SOURCES} Sources au maximum`)
         return
       }
-      const item =
-        type === 'source'
-          ? makeSource(p.x, p.y, e.altKey)
-          : type === 'golden'
-            ? makeGolden(p.x, p.y, e.altKey)
-            : type === 'kpi'
-              ? makeKpi(p.x, p.y, e.altKey)
-              : makeChart(p.x, p.y, e.altKey)
-      applyItems([...items, item])
-      setSelectedIds([item.id])
+      setSelectedIds([addItem(type, p.x, p.y, e.altKey)])
       setTool('Select')
-      pushLog(`Created ${type} “${item.text}”`)
       return
     }
 
@@ -969,6 +1198,7 @@ export default function Board() {
     }
     if (e.key === 'Escape') {
       e.preventDefault()
+      if (editRef.current) editRef.current.textContent = editStartRef.current
       setEditingId(null)
     }
   }
@@ -991,36 +1221,14 @@ export default function Board() {
 
   const finishDrop = () => setDropTargetId(null)
 
-  const dropOnSource = async (id: string, file: File) => {
-    const loaded = await loadedCsvFromFile(file)
-    applyCsv(id, loaded)
-  }
-
-  const dropOnCanvas = async (file: File, x: number, y: number) => {
-    if (sourceCount(itemsRef.current) >= MAX_SOURCES) {
-      pushLog('10 sources max')
-      return
-    }
-    const item = makeSource(x, y, false)
-    applyItems([...itemsRef.current, item])
-    setSelectedIds([item.id])
-    const loaded = await loadedCsvFromFile(file)
-    applyCsv(item.id, loaded)
-  }
-
   const onDropCanvas = (e: ReactDragEvent) => {
     if (![...e.dataTransfer.types].includes('Files')) return
     e.preventDefault()
     finishDrop()
-    const file = [...e.dataTransfer.files].find((f) => {
-      const n = f.name.toLowerCase()
-      return n.endsWith('.csv') || n.endsWith('.xlsx')
-    })
-    if (!file) return
     const canvas = canvasRef.current
     if (!canvas) return
     const p = canvasPoint(canvas, e.clientX, e.clientY, zoomRef.current)
-    void dropOnCanvas(file, p.x, p.y)
+    void importFiles([...e.dataTransfer.files], p.x, p.y)
   }
 
   const onDropItem = (e: ReactDragEvent, item: BoardItem) => {
@@ -1029,19 +1237,23 @@ export default function Board() {
     e.preventDefault()
     e.stopPropagation()
     finishDrop()
-    const file = [...e.dataTransfer.files].find((f) => {
-      const n = f.name.toLowerCase()
-      return n.endsWith('.csv') || n.endsWith('.xlsx')
-    })
-    if (!file) return
-    void dropOnSource(item.id, file)
+    void importFiles([...e.dataTransfer.files], item.x, item.y, item.id)
   }
 
-  const setKpiPicker = (id: string, patch: Partial<Pick<BoardItem, 'kpiAgg' | 'kpiColumn' | 'kpiNumerator' | 'kpiDenominator'>>) => {
-    applyItems(
-      itemsRef.current.map((item) => (item.id === id ? { ...item, ...patch, kpiReady: true } : item)),
-    )
+  const onPickFiles = (input: HTMLInputElement) => {
+    const files = [...(input.files ?? [])]
+    // Otherwise picking the same file again would do nothing.
+    input.value = ''
+    const canvas = canvasRef.current
+    if (!files.length || !canvas) return
+    const rect = canvas.getBoundingClientRect()
+    // Clear of the tool dock.
+    const p = canvasPoint(canvas, rect.left + 168, rect.top + 64, zoomRef.current)
+    void importFiles(files, p.x, p.y)
   }
+
+  const setKpiPicker = (id: string, patch: Partial<Pick<BoardItem, 'kpiAgg' | 'kpiColumn' | 'kpiNumerator' | 'kpiDenominator'>>) =>
+    patchItem('Calcul du KPI modifié', id, () => ({ ...patch, kpiReady: true }))
 
   const openZoom = (id: string) => {
     navigate(`/forge?table=${encodeURIComponent(id)}`)
@@ -1053,64 +1265,84 @@ export default function Board() {
       clearKpiProvenance()
       return
     }
-    const golden = inboundGolden(item.id, itemsRef.current, connectorsRef.current)
-    if (!golden?.cells || !item.kpiAgg) return
-    const prov = kpiContributingRows(
-      golden.cells,
-      {
-        agg: item.kpiAgg,
-        column: item.kpiColumn,
-        numerator: item.kpiNumerator,
-        denominator: item.kpiDenominator,
-      },
-      golden.joinFanout,
-    )
-    setKpiProvenance(item.id, prov.rowIndices)
+    const sheet = inboundSheet(item.id, itemsRef.current, connectorsRef.current)
+    const rows = kpiRows(item, sheet)
+    if (rows.length > 0) setKpiProvenance(item.id, rows)
   }
 
-  const saveProject = async () => {
-    const json = exportJson(zoom)
-    const path = await saveTextFile(json, {
-      defaultPath: 'projet.cutknot',
-      filters: [
-        { name: 'Cut Knot', extensions: ['cutknot'] },
-        { name: 'All files', extensions: ['*'] },
-      ],
+  const withFile = async (task: () => Promise<void>) => {
+    if (fileBusyRef.current) return
+    fileBusyRef.current = true
+    try {
+      await task()
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), true)
+    } finally {
+      fileBusyRef.current = false
+    }
+  }
+
+  const saveProject = () =>
+    withFile(async () => {
+      const { revision, projectPath } = getWorkspace()
+      const path = await saveTextFile(exportJson(zoomRef.current), {
+        filePath: projectPath,
+        defaultPath: 'projet.cutknot',
+        filters: PROJECT_FILTERS,
+      })
+      if (!path) return
+      // In a browser the file is only downloaded: there is no path to write to again.
+      markProjectSaved(window.cutknot ? path : null, revision)
+      pushLog(`Enregistré « ${fileBaseName(path)} »`)
+      notify(`Enregistré « ${fileBaseName(path)} »`)
     })
-    if (path) pushLog(`Enregistré « ${path.split(/[/\\]/).pop()} »`)
-  }
 
-  const openProject = async () => {
-    const opened = await openTextFile([
-      { name: 'Cut Knot', extensions: ['cutknot'] },
-      { name: 'All files', extensions: ['*'] },
-    ])
-    if (!opened) return
-    importJson(opened.text, opened.path)
-    pushLog(`Ouvert « ${opened.path.split(/[/\\]/).pop()} »`)
-  }
-
-  const exportCsv = async () => {
-    const golden = itemsRef.current.find((i) => i.type === 'golden' && i.cells)
-    const kpis = itemsRef.current
-      .filter((i) => i.type === 'kpi')
-      .map((i) => ({
-        title: i.text,
-        measure: i.measure ?? '—',
-        agg: i.kpiAgg,
-        column: i.kpiColumn ?? i.kpiNumerator,
-      }))
-    const body = [
-      golden?.cells ? exportGoldenCsv(golden.cells) : '',
-      '',
-      exportKpiSummaryCsv(kpis),
-    ].join('\n')
-    await saveTextFile(body, {
-      defaultPath: 'golden-export.csv',
-      filters: [{ name: 'CSV', extensions: ['csv'] }],
+  const openProject = () =>
+    withFile(async () => {
+      if (hasUnsavedWork() && !window.confirm('Travail non enregistré. Ouvrir quand même ?')) return
+      const opened = await openTextFile(PROJECT_FILTERS)
+      if (!opened) return
+      importJson(opened.text, window.cutknot ? opened.path : null)
+      syncRefsFromStore()
+      setSelectedIds([])
+      setEditingId(null)
+      setConnectorDraft(null)
+      pushLog(`Ouvert « ${fileBaseName(opened.path)} »`)
+      notify(`Ouvert « ${fileBaseName(opened.path)} »`)
     })
-    pushLog('Export CSV Golden + KPI')
-  }
+
+  const exportCsv = () =>
+    withFile(async () => {
+      const all = getWorkspace().items
+      const golden =
+        all.find((i) => i.type === 'golden' && selectedRef.current.includes(i.id)) ??
+        all.find((i) => i.type === 'golden' && i.cells)
+      const kpis = all
+        .filter((i) => i.type === 'kpi')
+        .map((i) => ({
+          title: i.text,
+          measure: i.measure ?? '—',
+          agg: i.kpiAgg,
+          column: i.kpiAgg === 'ratio' ? `${i.kpiNumerator} / ${i.kpiDenominator}` : i.kpiColumn,
+        }))
+      if (golden && !golden.cells) throw new Error(`« ${golden.text} » est vide : rien à exporter`)
+      if (!golden && kpis.length === 0) throw new Error('Rien à exporter : créez une Golden ou un KPI')
+      const parts = golden?.cells ? [exportGoldenCsv(golden.cells)] : []
+      if (kpis.length > 0) parts.push(exportKpiSummaryCsv(kpis))
+      const path = await saveTextFile(parts.join('\n\n'), {
+        defaultPath: 'golden-export.csv',
+        filters: [{ name: 'CSV', extensions: ['csv'] }],
+      })
+      if (!path) return
+      pushLog(`Export « ${fileBaseName(path)} »`)
+      notify(`Exporté « ${fileBaseName(path)} »`)
+    })
+
+  /** The header and the shortcuts outlive a render: they always call the latest version. */
+  const actionsRef = useRef({ save: saveProject, open: openProject, exportCsv })
+  useEffect(() => {
+    actionsRef.current = { save: saveProject, open: openProject, exportCsv }
+  })
 
   useEffect(() => {
     if (!setHeaderActions) return
@@ -1120,7 +1352,8 @@ export default function Board() {
           type="button"
           className="header-ghost-btn"
           data-testid="header-save"
-          onClick={() => void saveProject()}
+          title="Ctrl+S"
+          onClick={() => void actionsRef.current.save()}
         >
           Enregistrer
         </button>
@@ -1128,7 +1361,7 @@ export default function Board() {
           type="button"
           className="header-ghost-btn"
           data-testid="header-open"
-          onClick={() => void openProject()}
+          onClick={() => void actionsRef.current.open()}
         >
           Ouvrir
         </button>
@@ -1136,15 +1369,13 @@ export default function Board() {
           type="button"
           className="header-ghost-btn"
           data-testid="header-export-csv"
-          onClick={() => void exportCsv()}
+          onClick={() => void actionsRef.current.exportCsv()}
         >
           Export CSV
         </button>
       </>,
     )
     return () => setHeaderActions(null)
-    // Stable chrome: callbacks close over latest refs via function bodies.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setHeaderActions])
 
   useEffect(() => {
@@ -1177,83 +1408,26 @@ export default function Board() {
       loadCells: (id, cells, fileName = 'table.csv') => {
         applyCsv(id, { name: fileName, cells, filePath: undefined })
       },
-      createSource: (x, y) => {
-        const item = makeSource(x, y, false)
-        applyItems([...itemsRef.current, item])
-        return item.id
-      },
-      createGolden: (x, y) => {
-        const item = makeGolden(x, y, false)
-        applyItems([...itemsRef.current, item])
-        return item.id
-      },
-      createKpi: (x, y) => {
-        const item = makeKpi(x, y, false)
-        applyItems([...itemsRef.current, item])
-        return item.id
-      },
-      createChart: (x, y) => {
-        const item = makeChart(x, y, false)
-        applyItems([...itemsRef.current, item])
-        return item.id
-      },
-      connect: (fromId, toId) => {
-        const id = allocId('c')
-        const from = itemsRef.current.find((i) => i.id === fromId)
-        const to = itemsRef.current.find((i) => i.id === toId)
-        let label: string | undefined
-        if (from?.type === 'source' && to?.type === 'golden') label = 'Join · ID'
-        if (from?.type === 'golden' && to?.type === 'kpi') label = 'Ratio'
-        if ((from?.type === 'golden' || from?.type === 'source') && to?.type === 'chart') {
-          label = 'Grouper · Zone'
-        }
-        applyConnectors([
-          ...connectorsRef.current,
-          { id, type: 'connector', fromId, toId, label },
-        ])
-        return id
-      },
-      retarget: (connectorId, fromId, toId) => {
-        applyConnectors(
-          connectorsRef.current.map((c) => {
-            if (c.id !== connectorId) return c
-            return { ...c, fromId: fromId ?? c.fromId, toId: toId ?? c.toId }
-          }),
-        )
-      },
-      setKpiPicker: (id, spec) => {
-        applyItems(
-          itemsRef.current.map((item) =>
-            item.id === id
-              ? {
-                  ...item,
-                  kpiReady: true,
-                  kpiAgg: spec.agg,
-                  kpiColumn: spec.column ?? item.kpiColumn,
-                  kpiNumerator: spec.numerator ?? item.kpiNumerator,
-                  kpiDenominator: spec.denominator ?? item.kpiDenominator,
-                  text: spec.title ?? item.text,
-                }
-              : item,
-          ),
-        )
-      },
-      setChartKind: (id, kind) => {
-        applyItems(
-          itemsRef.current.map((item) =>
-            item.id === id && item.type === 'chart'
-              ? {
-                  ...item,
-                  chartKind: kind,
-                  text:
-                    kind === 'bar_vertical'
-                      ? 'GRAPHE · COÛT PAR ZONE (€)'
-                      : `GRAPHE · ${CHART_KIND_LABELS[kind]}`,
-                }
-              : item,
-          ),
-        )
-      },
+      createSource: (x, y) => addItem('source', x, y),
+      createGolden: (x, y) => addItem('golden', x, y),
+      createKpi: (x, y) => addItem('kpi', x, y),
+      createChart: (x, y) => addItem('chart', x, y),
+      connect,
+      retarget,
+      setKpiPicker: (id, spec) =>
+        patchItem('Calcul du KPI modifié', id, (item) => ({
+          kpiReady: true,
+          kpiAgg: spec.agg,
+          kpiColumn: spec.column ?? item.kpiColumn,
+          kpiNumerator: spec.numerator ?? item.kpiNumerator,
+          kpiDenominator: spec.denominator ?? item.kpiDenominator,
+          text: spec.title ?? item.text,
+        })),
+      setChartKind: (id, kind) =>
+        patchItem('Type de graphe modifié', id, () => ({
+          chartKind: kind,
+          text: `Graphe · ${CHART_KIND_LABELS[kind]}`,
+        })),
       setView: (id, view) => {
         applyItems(
           itemsRef.current.map((item) => {
@@ -1266,19 +1440,22 @@ export default function Board() {
       addComment: (targetId, author, text) => addComment({ targetId, author, text }),
       getComments: () => getWorkspace().comments,
       saveProjectJson: () => exportJson(zoomRef.current),
-      loadProjectJson: (json) => importJson(json),
+      loadProjectJson: (json) => {
+        importJson(json)
+        syncRefsFromStore()
+      },
       zoomToForge: (id) => openZoom(id),
       zoomToFit: () => zoomToFit(),
       reset: () => {
         resetWorkspace()
         syncRefsFromStore()
         setSelectedIds([])
+        setMessage(null)
         setZoom(1)
       },
-      acceptSimulatedProposal: (sourceId, action) => acceptSimulatedProposal(sourceId, action),
+      acceptSimulatedProposal: applyAiAction,
       refuseSimulatedProposal: () => {
-        pushLog('Proposition AI refusée')
-        setAiProposal(null)
+        handleAiRefuse()
       },
     }
     return () => {
@@ -1287,13 +1464,49 @@ export default function Board() {
   }, [
     applyCsv,
     applyItems,
-    applyConnectors,
-    acceptSimulatedProposal,
-    pushLog,
+    addItem,
+    patchItem,
+    connect,
+    retarget,
+    applyAiAction,
+    handleAiRefuse,
     addComment,
     exportJson,
     importJson,
     navigate,
+  ])
+
+  useLayoutEffect(() => {
+    const next: Record<string, number> = {}
+    for (const el of canvasRef.current?.querySelectorAll<HTMLElement>('.board-item') ?? []) {
+      next[el.dataset.itemId ?? ''] = el.offsetHeight
+    }
+    setHeights((prev) => {
+      const ids = Object.keys(next)
+      const same = ids.length === Object.keys(prev).length && ids.every((id) => prev[id] === next[id])
+      return same ? prev : next
+    })
+  }, [items, connectors, editingId, provenanceRows])
+
+  const provKpi = provenanceKpiId ? items.find((it) => it.id === provenanceKpiId) : undefined
+  const provSheet = provKpi ? inboundSheet(provKpi.id, items, connectors) : undefined
+  // The rows shown must follow the table and the choices made since the click.
+  useEffect(() => {
+    if (!provenanceKpiId) return
+    const kpi = itemsRef.current.find((it) => it.id === provenanceKpiId)
+    const sheet = inboundSheet(provenanceKpiId, itemsRef.current, connectorsRef.current)
+    const rows = kpi ? kpiRows(kpi, sheet) : []
+    if (rows.length > 0) setKpiProvenance(provenanceKpiId, rows)
+    else clearKpiProvenance()
+  }, [
+    provenanceKpiId,
+    provSheet?.cells,
+    provKpi?.kpiAgg,
+    provKpi?.kpiColumn,
+    provKpi?.kpiNumerator,
+    provKpi?.kpiDenominator,
+    setKpiProvenance,
+    clearKpiProvenance,
   ])
 
   const primaryItem = selectedIds.length === 1 ? items.find((i) => i.id === selectedIds[0]) : undefined
@@ -1302,42 +1515,42 @@ export default function Board() {
   const widItems =
     selectedIds.length > 1
       ? [
-          { t: 'now', a: `Selected ${selectedIds.length} items`, state: 'current' as const },
+          { t: 'now', a: `${selectedIds.length} éléments sélectionnés`, state: 'current' as const },
           ...log.slice(0, 5).map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state })),
         ]
       : primaryItem
         ? [
             {
               t: 'now',
-              a: `Selected ${primaryItem.type}: “${primaryItem.text}”`,
+              a: `Sélection : « ${primaryItem.text} »`,
               state: 'current' as const,
             },
             {
               t: 'pos',
-              a: `at (${Math.round(primaryItem.x)}, ${Math.round(primaryItem.y)})`,
+              a: `Position (${Math.round(primaryItem.x)}, ${Math.round(primaryItem.y)})`,
               state: 'current' as const,
             },
             ...log.slice(0, 4).map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state })),
           ]
         : primaryConn
           ? [
-              { t: 'now', a: 'Selected connector', state: 'current' as const },
+              { t: 'now', a: 'Flèche sélectionnée', state: 'current' as const },
               ...log.slice(0, 5).map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state })),
             ]
           : connectorDraft
             ? [
-                { t: 'now', a: 'Pick connector target…', state: 'current' as const },
+                { t: 'now', a: 'Choisissez le bloc à relier…', state: 'current' as const },
                 ...log.slice(0, 5).map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state })),
               ]
             : log.map((e) => ({ id: e.id, t: e.t, a: e.a, state: e.state }))
 
   const scopeLabel =
     selectedIds.length > 1
-      ? `${selectedIds.length} selected`
+      ? `${selectedIds.length} sélectionnés`
       : primaryItem
         ? primaryItem.text.slice(0, 28)
         : primaryConn
-          ? 'Connector'
+          ? 'Flèche'
           : 'Global'
 
   const canvasW = Math.max(1200, ...items.map((i) => i.x + i.w + 200))
@@ -1348,7 +1561,12 @@ export default function Board() {
       hideTools
       center={
         <section className="panel board-vision" data-testid="board-vision">
-          <div className="board-canvas-wrap">
+          <div
+            className="board-canvas-wrap"
+            onDragOver={onDragOverCanvas}
+            onDragLeave={() => setDropTargetId(null)}
+            onDrop={onDropCanvas}
+          >
             <div className="board-floating-tools" data-testid="board-floating-tools" onPointerDown={(e) => e.stopPropagation()}>
               <Tools active={tool} onSelect={(t) => setTool(t as ToolName)} variant="board" />
             </div>
@@ -1383,6 +1601,42 @@ export default function Board() {
                 Recentrer
               </button>
             </div>
+            {items.length === 0 && (
+              <div className="board-empty" data-testid="board-empty">
+                <p>Déposez vos fichiers CSV ou Excel ici pour commencer.</p>
+                <button
+                  type="button"
+                  className="board-zoom-btn primary"
+                  data-testid="board-import"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  Importer des fichiers
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept=".csv,.xlsx"
+                  hidden
+                  data-testid="board-import-input"
+                  onChange={(ev) => onPickFiles(ev.currentTarget)}
+                />
+              </div>
+            )}
+            <div
+              className={`board-message${message?.error ? ' is-error' : ''}`}
+              role="status"
+              data-testid="board-message"
+            >
+              {message && (
+                <>
+                  <span>{message.text}</span>
+                  <button type="button" aria-label="Fermer le message" onClick={() => setMessage(null)}>
+                    ×
+                  </button>
+                </>
+              )}
+            </div>
             <div
               className={`board-canvas tool-${tool.toLowerCase()}${spaceDown ? ' panning' : ''}${connectorDraft ? ' connecting' : ''}${dropTargetId === 'canvas' ? ' is-drop-target' : ''}`}
               ref={canvasRef}
@@ -1391,9 +1645,6 @@ export default function Board() {
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
               onPointerCancel={onPointerUp}
-              onDragOver={onDragOverCanvas}
-              onDragLeave={() => setDropTargetId(null)}
-              onDrop={onDropCanvas}
             >
               <div className="board-zoom-space" style={{ width: canvasW * zoom, height: canvasH * zoom }}>
                 <div
@@ -1423,9 +1674,13 @@ export default function Board() {
                       const from = items.find((i) => i.id === c.fromId)
                       const to = items.find((i) => i.id === c.toId)
                       if (!from || !to) return null
-                      const path = bezierConnectorPath(from, to)
+                      const path = bezierConnectorPath(
+                        { ...from, h: heights[from.id] ?? from.h },
+                        { ...to, h: heights[to.id] ?? to.h },
+                      )
                       const selected = selectedIds.includes(c.id)
-                      const label = c.label ?? ''
+                      const fullLabel = connectorLabel(from, to, items, connectors)
+                      const label = fullLabel.length > 26 ? `${fullLabel.slice(0, 25)}…` : fullLabel
                       const pillW = Math.max(56, label.length * 7 + 20)
                       const pillH = 22
                       return (
@@ -1500,23 +1755,23 @@ export default function Board() {
                     const isEditing = editingId === item.id
                     const grid = item.cells
                     const isApercu = (item.type === 'source' || item.type === 'golden') && item.view === 'apercu'
-                    const isChip = (item.type === 'source' || item.type === 'golden') && item.view !== 'apercu'
                     const mini =
                       isApercu && grid
                         ? miniPreviewColumns(grid)
                         : { rows: [] as string[][], colIndices: [] as number[], hiddenCols: 0 }
                     const headers = mini.rows[0] ?? grid?.[0] ?? []
                     const fullHeaderCount = grid?.[0]?.length ?? 0
-                    const kpiCols =
-                      item.type === 'kpi'
-                        ? numericColumnNames(
-                            items.find((row) =>
-                              connectors.some(
-                                (c) => c.fromId === row.id && c.toId === item.id && row.type === 'golden',
-                              ),
-                            )?.cells,
-                          )
-                        : []
+                    const sheetCells =
+                      item.type === 'kpi' || item.type === 'chart'
+                        ? inboundSheet(item.id, items, connectors)?.cells
+                        : undefined
+                    const numericCols = numericColumnNames(sheetCells)
+                    // A saved column with too few numbers still counts: it is not missing.
+                    const valueColumns = (picked: string | undefined) =>
+                      picked && !numericCols.includes(picked) && sheetCells?.[0]?.includes(picked)
+                        ? [picked, ...numericCols]
+                        : numericCols
+                    const isProvKpi = item.type === 'kpi' && provenanceKpiId === item.id
                     const chartKind: ChartKind =
                       item.chartKind && isChartKind(String(item.chartKind))
                         ? (item.chartKind as ChartKind)
@@ -1526,13 +1781,13 @@ export default function Board() {
                         key={item.id}
                         data-testid={`item-${item.id}`}
                         data-item-type={item.type}
+                        data-item-id={item.id}
                         className={`board-item board-${item.type}${isApercu ? ' is-apercu' : ''}${selected ? ' selected' : ''}${connectorDraft === item.id ? ' connect-source' : ''}${dropTargetId === item.id ? ' is-drop-target' : ''}${item.stale ? ' is-stale' : ''}${item.error ? ' is-error' : ''}`}
                         style={{
                           left: item.x,
                           top: item.y,
                           width: item.w,
                           minHeight: item.h,
-                          height: isChip || item.type === 'kpi' || item.type === 'chart' ? item.h : undefined,
                         }}
                         onPointerDown={(ev) => onPointerDownItem(ev, item)}
                         onDoubleClick={(ev) => onDoubleClickItem(ev, item)}
@@ -1560,6 +1815,7 @@ export default function Board() {
                             <span className="board-golden-ico" aria-hidden />
                             <div
                               className={`board-golden-name${isEditing ? ' editing' : ''}`}
+                              title={item.text}
                               contentEditable={isEditing}
                               suppressContentEditableWarning
                               ref={isEditing ? editRef : undefined}
@@ -1567,10 +1823,11 @@ export default function Board() {
                               onKeyDown={isEditing ? onEditKeyDown : undefined}
                               onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
                             >
-                              {goldenChipLabel(item)}
+                              {item.text}
                             </div>
                           </div>
                         )}
+                        {item.type === 'golden' && !isApercu && <GoldenStatus item={item} />}
                         {isApercu && (
                           <div className="board-table-inner">
                             <div className="board-table-head">
@@ -1583,7 +1840,7 @@ export default function Board() {
                                 onKeyDown={isEditing ? onEditKeyDown : undefined}
                                 onPointerDown={isEditing ? (ev) => ev.stopPropagation() : undefined}
                               >
-                                {item.type === 'golden' ? goldenChipLabel(item) : item.text}
+                                {item.text}
                               </div>
                               <div className="board-table-actions">
                                 {item.type === 'source' && (
@@ -1632,9 +1889,9 @@ export default function Board() {
                                     <tbody>
                                       {mini.rows.slice(1).map((row, ri) => {
                                         const isProv =
-                                          item.type === 'golden' &&
-                                          provenanceKpiId != null &&
-                                          provenanceRows.includes(ri)
+                                          item.id === provSheet?.id &&
+                                          // Ascending rows: the first ones are enough for the preview.
+                                          provenanceRows.slice(0, MINI_PREVIEW_ROWS).includes(ri)
                                         return (
                                           <tr
                                             key={ri}
@@ -1653,31 +1910,27 @@ export default function Board() {
                                     </tbody>
                                   </table>
                                 </div>
+                                {item.type === 'golden' && <GoldenStatus item={item} />}
                                 <div className="board-table-foot">
                                   <span>
-                                    {rowCountOf(item.cells)} lignes
-                                    {item.type === 'golden'
-                                      ? ` · ${item.lostRows ?? 0} ligne${(item.lostRows ?? 0) === 1 ? '' : 's'} perdue${(item.lostRows ?? 0) === 1 ? '' : 's'}`
-                                      : ' · Source'}
+                                    {plural(rowCountOf(item.cells), 'ligne', 'lignes')}
+                                    {item.type === 'golden' ? '' : ' · Source'}
                                     {mini.hiddenCols > 0
                                       ? ` · +${mini.hiddenCols} col.`
                                       : fullHeaderCount > headers.length
                                         ? ` · +${fullHeaderCount - headers.length} col.`
                                         : ''}
                                   </span>
-                                  {item.type === 'golden' && (item.lostRows ?? 0) === 0 && (
-                                    <span className="board-zero-loss" data-testid="zero-loss">
-                                      0 ligne perdue
-                                    </span>
-                                  )}
                                 </div>
                               </>
+                            ) : item.type === 'golden' ? (
+                              <GoldenStatus item={item} />
                             ) : (
                               <div className="board-empty-grid">Choisir CSV</div>
                             )}
                           </div>
                         )}
-                        {item.error && (
+                        {item.type === 'source' && item.error && (
                           <div className="board-source-error" data-testid="source-error">
                             {item.error}
                           </div>
@@ -1711,10 +1964,10 @@ export default function Board() {
                             </div>
                             <div className="board-kpi-measure-row">
                               <div
-                                className={`board-kpi-measure${provenanceKpiId === item.id ? ' is-provenance' : ''}`}
+                                className={`board-kpi-measure${isProvKpi ? ' is-provenance' : ''}`}
                                 data-testid="kpi-measure"
-                                data-provenance={provenanceKpiId === item.id ? '1' : undefined}
-                                title="1 clic — provenance des lignes"
+                                data-provenance={isProvKpi ? '1' : undefined}
+                                title="Voir les lignes utilisées"
                                 onPointerDown={(ev) => ev.stopPropagation()}
                                 onClick={(ev) => {
                                   ev.stopPropagation()
@@ -1727,15 +1980,15 @@ export default function Board() {
                                 {kpiFormulaLabel(item)}
                               </span>
                             </div>
-                            <div
-                              className={`board-kpi-caption${item.kpiSkippedWarning ? ' has-warning' : ''}`}
-                              data-testid="kpi-provenance"
-                            >
-                              {item.kpiSkippedWarning
-                                ? `${provenanceKpiId === item.id ? `${provenanceRows.length} lignes sources surlignées · ` : ''}${item.kpiSkippedWarning}`
-                                : provenanceKpiId === item.id
-                                  ? `Cliquer sur le chiffre surligne les ${provenanceRows.length} lignes sources · Traçabilité 1 clic · 0 cellule ignorée`
-                                  : 'Cliquer sur le chiffre surligne les lignes sources · Traçabilité 1 clic · 0 cellule ignorée'}
+                            <div className="board-kpi-caption" data-testid="kpi-provenance">
+                              {isProvKpi
+                                ? plural(provenanceRows.length, 'ligne utilisée', 'lignes utilisées')
+                                : item.measure !== '—' && 'Cliquez sur le chiffre pour voir ses lignes'}
+                              {item.kpiSkippedWarning && (
+                                <div className="board-kpi-warning" data-testid="kpi-warning">
+                                  {item.kpiSkippedWarning}
+                                </div>
+                              )}
                             </div>
                             <div
                               className="board-kpi-picker"
@@ -1758,45 +2011,27 @@ export default function Board() {
                               </select>
                               {item.kpiAgg === 'ratio' ? (
                                 <>
-                                  <select
-                                    aria-label="Numérateur"
-                                    value={item.kpiNumerator ?? ''}
-                                    onChange={(ev) => setKpiPicker(item.id, { kpiNumerator: ev.target.value })}
-                                  >
-                                    <option value="">—</option>
-                                    {kpiCols.map((col) => (
-                                      <option key={`n-${col}`} value={col}>
-                                        {col}
-                                      </option>
-                                    ))}
-                                  </select>
+                                  <ColumnSelect
+                                    label="Numérateur"
+                                    value={item.kpiNumerator}
+                                    columns={valueColumns(item.kpiNumerator)}
+                                    onPick={(col) => setKpiPicker(item.id, { kpiNumerator: col })}
+                                  />
                                   <span className="board-kpi-ratio-sep">/</span>
-                                  <select
-                                    aria-label="Dénominateur"
-                                    value={item.kpiDenominator ?? ''}
-                                    onChange={(ev) => setKpiPicker(item.id, { kpiDenominator: ev.target.value })}
-                                  >
-                                    <option value="">—</option>
-                                    {kpiCols.map((col) => (
-                                      <option key={`d-${col}`} value={col}>
-                                        {col}
-                                      </option>
-                                    ))}
-                                  </select>
+                                  <ColumnSelect
+                                    label="Dénominateur"
+                                    value={item.kpiDenominator}
+                                    columns={valueColumns(item.kpiDenominator)}
+                                    onPick={(col) => setKpiPicker(item.id, { kpiDenominator: col })}
+                                  />
                                 </>
                               ) : (
-                                <select
-                                  aria-label="Colonne"
-                                  value={item.kpiColumn ?? ''}
-                                  onChange={(ev) => setKpiPicker(item.id, { kpiColumn: ev.target.value })}
-                                >
-                                  <option value="">—</option>
-                                  {kpiCols.map((col) => (
-                                    <option key={col} value={col}>
-                                      {col}
-                                    </option>
-                                  ))}
-                                </select>
+                                <ColumnSelect
+                                  label="Colonne"
+                                  value={item.kpiColumn}
+                                  columns={valueColumns(item.kpiColumn)}
+                                  onPick={(col) => setKpiPicker(item.id, { kpiColumn: col })}
+                                />
                               )}
                             </div>
                           </div>
@@ -1827,32 +2062,57 @@ export default function Board() {
                                 value={chartKind}
                                 onChange={(ev) => {
                                   const v = ev.target.value
-                                  if (isChartKind(v)) {
-                                    applyItems(
-                                      itemsRef.current.map((it) =>
-                                        it.id === item.id
-                                          ? {
-                                              ...it,
-                                              chartKind: v,
-                                              text: `Graphe · ${CHART_KIND_LABELS[v]}`,
-                                            }
-                                          : it,
-                                      ),
-                                    )
-                                  }
+                                  if (!isChartKind(v)) return
+                                  patchItem('Type de graphe modifié', item.id, () => ({
+                                    chartKind: v,
+                                    text: `Graphe · ${CHART_KIND_LABELS[v]}`,
+                                  }))
                                 }}
                               >
-                                {CHART_KINDS.map((k, i) => (
+                                {!PICKER_CHART_KINDS.includes(chartKind) && (
+                                  <option value={chartKind} disabled>
+                                    {CHART_KIND_LABELS[chartKind]} (plus proposé)
+                                  </option>
+                                )}
+                                {PICKER_CHART_KINDS.map((k) => (
                                   <option key={k} value={k}>
-                                    {CHART_KIND_LABELS[k]} ({i + 1} / 10)
+                                    {CHART_KIND_LABELS[k]}
                                   </option>
                                 ))}
                               </select>
-                              <span data-testid="chart-kind-index" hidden>
-                                {chartKindIndex(chartKind)} / 10
-                              </span>
                             </div>
-                            <ChartSvg series={item.chartSeries} />
+                            <div
+                              className="board-kpi-picker"
+                              data-testid="chart-columns"
+                              onPointerDown={(ev) => ev.stopPropagation()}
+                            >
+                              {chartKind !== 'histogram' && (
+                                <ColumnSelect
+                                  label="Catégorie"
+                                  value={item.chartCategoryColumn}
+                                  columns={sheetCells?.[0] ?? []}
+                                  onPick={(col) =>
+                                    patchItem('Catégorie du graphe modifiée', item.id, (it) => ({
+                                      chartCategoryColumn: col,
+                                      // Stacked bars need two different columns: swap them.
+                                      chartSeriesColumn:
+                                        it.chartSeriesColumn === col ? it.chartCategoryColumn : it.chartSeriesColumn,
+                                    }))
+                                  }
+                                />
+                              )}
+                              <ColumnSelect
+                                label="Valeur"
+                                value={item.chartValueColumn}
+                                columns={valueColumns(item.chartValueColumn)}
+                                onPick={(col) =>
+                                  patchItem('Valeur du graphe modifiée', item.id, () => ({ chartValueColumn: col }))
+                                }
+                              />
+                            </div>
+                            <ChartBoundary resetKey={item.chartSeries}>
+                              <ChartSvg series={item.chartSeries} />
+                            </ChartBoundary>
                           </div>
                         )}
                         {item.type === 'arrow' && <div className="board-arrow-text">{item.text}</div>}

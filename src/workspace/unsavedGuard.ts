@@ -1,0 +1,10 @@
+/** Asks before the window or tab closes while work is unsaved. */
+
+import { getWorkspace, hasUnsavedWork } from './store.ts'
+
+export function installUnsavedGuard() {
+  // In Electron this only blocks the close: electron/main.ts shows the question.
+  window.addEventListener('beforeunload', (event) => {
+    if (hasUnsavedWork() && getWorkspace().items.length > 0) event.preventDefault()
+  })
+}

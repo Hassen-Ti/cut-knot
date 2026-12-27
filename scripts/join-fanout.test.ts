@@ -116,12 +116,15 @@ describe('ratio — rows without a denominator', () => {
 describe('join fan-out — group by, Forge, charts and AI agree', () => {
   const base = { cells: joined.cells, fanout: joined.fanout }
 
-  it('group_by totals reconcile with the KPI', () => {
+  it('group_by counts a joined row once in every group, and once in the total', () => {
     const res = engineDispatch({
       op: 'group_by', ...base, categoryColumn: 'Zone', valueColumn: 'Montant', agg: 'sum',
     })
     assert.ok(res.ok && res.op === 'group_by')
+    // Tour A (100) runs in both zones: Nord = A + B, Sud = A. The table total is still 150.
+    assert.deepEqual(res.cells.slice(1), [['Nord', '150'], ['Sud', '100']])
     assert.equal(res.total, 150)
+    assert.match(res.log, /ces groupes ne s'additionnent pas/)
   })
 
   it('group_by average uses each joined row once per group', () => {
@@ -155,6 +158,8 @@ describe('join fan-out — group by, Forge, charts and AI agree', () => {
         joined.fanout,
       )
       assert.equal(chart.total, 150)
+      if (kind !== 'heatmap') assert.deepEqual(chart.values, [150, 100])
+      if (kind !== 'heatmap') assert.match(chart.note ?? '', /ne s'additionnent pas/)
     })
   }
 

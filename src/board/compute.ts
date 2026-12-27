@@ -1,9 +1,12 @@
 import { joinAggregateLog, joinFanoutLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
 import { computeKpi, defaultKpiSpec, formatMeasure, kpiSkippedWarning, type KpiSpec } from '../csv/kpi.ts'
 import {
+  CHART_KIND_LABELS,
   CHART_KINDS,
   computeChartSeries,
+  defaultChartColumns,
   isChartKind,
+  PICKER_CHART_KINDS,
   type ChartKind,
   type ChartSpec,
 } from '../engine/charts.ts'
@@ -12,7 +15,6 @@ import {
   CHART_W,
   goldenChipLabel,
   goldenDims,
-  inboundGolden,
   inboundSheet,
   inboundSourceArrows,
   sourceDims,
@@ -153,8 +155,12 @@ export function markSourceAndGoldensStale(
 export function recomputeBoard(items: BoardItem[], connectors: Connector[]): BoardItem[] {
   const goldens = items.map((item) => {
     if (item.type !== 'golden') return item
-    const inbound = inboundSourceArrows(item.id, items, connectors).filter(sourceHasData)
-    const watchedStale = inboundSourceArrows(item.id, items, connectors).some((source) => source.stale)
+    const sources = inboundSourceArrows(item.id, items, connectors)
+    const inbound = sources.filter(sourceHasData)
+    const watchedStale = sources.some((source) => source.stale)
+    const unreadable = sources.find((source) => source.error)
+    // One Source still without data: joining the others would show a partial table as if complete.
+    const waitingFor = inbound.length > 0 ? sources.find((source) => !sourceHasData(source)) : undefined
     const dimsChip = goldenDims('chip', goldenChipLabel(item))
     const dimsApercu = goldenDims('apercu', item.text)
     const dims = item.view === 'apercu' ? dimsApercu : dimsChip
@@ -165,109 +171,108 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       if (item.forgeLockKey === key) {
         return {
           ...item,
+          error: undefined,
           stale: false,
           w: dims.w,
           h: dims.h,
         }
       }
     }
-
-    if (inbound.length === 0) {
-      return {
-        ...item,
-        cells: undefined,
-        joinStatus: undefined,
-        joinNote: undefined,
-        orphanWarning: undefined,
-        fanoutWarning: undefined,
-        joinFanout: undefined,
-        lostRows: 0,
-        forgeLocked: undefined,
-        forgeLockKey: undefined,
-        stale: Boolean(item.cells) || Boolean(item.stale),
-        w: dims.w,
-        h: dims.h,
-      }
+    // A Source that is briefly unreadable (file open in Excel) must not erase Forge work.
+    if (item.forgeLocked && item.cells && item.cells.length > 0 && (unreadable || waitingFor)) {
+      return { ...item, error: undefined, stale: true, w: dims.w, h: dims.h }
     }
 
+    const blank: BoardItem = {
+      ...item,
+      cells: undefined,
+      error: undefined,
+      joinStatus: undefined,
+      joinNote: undefined,
+      orphanWarning: undefined,
+      fanoutWarning: undefined,
+      joinFanout: undefined,
+      joinReport: undefined,
+      forgeLocked: undefined,
+      forgeLockKey: undefined,
+      stale: watchedStale,
+      w: dims.w,
+      h: dims.h,
+    }
+
+    if (unreadable) {
+      return { ...blank, error: `« ${unreadable.text} » illisible : ${unreadable.error}` }
+    }
+    if (waitingFor) {
+      return { ...blank, error: `En attente des données de « ${waitingFor.text} »` }
+    }
+    if (inbound.length === 0) {
+      return { ...blank, stale: Boolean(item.cells) || Boolean(item.stale) }
+    }
     if (inbound.length === 1) {
       const source = inbound[0]!
-      return {
-        ...item,
-        cells: source.cells,
-        joinStatus: undefined,
-        joinNote: undefined,
-        orphanWarning: undefined,
-        fanoutWarning: undefined,
-        joinFanout: source.joinFanout,
-        lostRows: 0,
-        forgeLocked: undefined,
-        forgeLockKey: undefined,
-        stale: watchedStale,
-        w: dims.w,
-        h: dims.h,
-      }
+      return { ...blank, cells: source.cells, joinFanout: source.joinFanout }
     }
-
     if (inbound.length > 2) {
       return {
-        ...item,
-        cells: undefined,
-        joinStatus: undefined,
-        joinNote: undefined,
-        orphanWarning: `Impossible de joindre plus de 2 Sources (${inbound.length} connectées)`,
-        fanoutWarning: undefined,
-        joinFanout: undefined,
-        lostRows: 0,
-        forgeLocked: undefined,
-        forgeLockKey: undefined,
-        stale: watchedStale,
-        w: dims.w,
-        h: dims.h,
+        ...blank,
+        error: `Impossible de joindre plus de 2 Sources (${inbound.length} connectées)`,
       }
     }
 
     const left = inbound[0]!
     const right = inbound[1]!
-    const { cells, key, aggregatedRightRows, orphanRightRows, repeatedLeftRows, fanout } = leftJoin(
-      left.cells ?? [],
-      right.cells ?? [],
-      left.joinFanout,
-    )
-    const joinStatus = key ? undefined : ('no-key' as const)
-    const label = joinStatus === 'no-key' ? 'no join key' : item.text
-    const joinDims = item.view === 'apercu' ? goldenDims('apercu', item.text) : goldenDims('chip', label)
+    const joined = leftJoin(left.cells ?? [], right.cells ?? [], left.joinFanout)
+    const { key, aggregatedRightRows, orphanRightRows } = joined
+    const joinDims = (label: string) => goldenDims(item.view === 'apercu' ? 'apercu' : 'chip', label)
+    if (!key) {
+      const failed: BoardItem = {
+        ...blank,
+        joinStatus: 'no-key',
+        error: `Aucune colonne commune entre « ${left.text} » et « ${right.text} »`,
+      }
+      const size = joinDims(goldenChipLabel(failed))
+      return { ...failed, w: size.w, h: size.h }
+    }
+    const size = joinDims(item.text)
     return {
-      ...item,
-      cells,
-      joinStatus,
+      ...blank,
+      cells: joined.cells,
       joinNote: joinAggregateLog(right.text, aggregatedRightRows),
       orphanWarning: joinOrphanLog(right.text, orphanRightRows),
-      fanoutWarning: joinFanoutLog(right.text, key, repeatedLeftRows),
-      joinFanout: fanout,
-      lostRows: orphanRightRows,
-      forgeLocked: undefined,
-      forgeLockKey: undefined,
-      stale: watchedStale,
-      w: joinDims.w,
-      h: joinDims.h,
+      fanoutWarning: joinFanoutLog(right.text, key, joined.repeatedLeftRows),
+      joinFanout: joined.fanout,
+      joinReport: {
+        main: left.text,
+        other: right.text,
+        key: key.leftKey === key.rightKey ? key.leftKey : `${key.leftKey} = ${key.rightKey}`,
+        duplicates: aggregatedRightRows,
+        unmatched: joined.unmatchedLeftRows,
+        unused: orphanRightRows,
+      },
+      w: size.w,
+      h: size.h,
     }
   })
 
+  /** Why the sheet feeding a KPI or a chart gives nothing, or null when it can be read. */
+  const sheetProblem = (sheet: BoardItem | undefined): string | null => {
+    if (!sheet) return 'Reliez ce bloc à une feuille'
+    if (sheet.error) return sheet.error
+    if (!sheet.cells || sheet.cells.length < 2) return `« ${sheet.text} » ne contient aucune ligne`
+    return null
+  }
+
   const withKpis = goldens.map((item) => {
     if (item.type !== 'kpi') return item
-    const golden = inboundGolden(item.id, goldens, connectors)
-    if (!golden) {
-      // Keep an engine-computed measure until a Golden is wired.
-      if (item.kpiReady && item.measure) return item
-      return { ...item, measure: '—', kpiReady: item.kpiReady, kpiSkippedWarning: undefined }
-    }
-    const cells = golden.cells
+    // Never keep the last number once its sheet is gone: it could not be traced any more.
+    const sheet = inboundSheet(item.id, goldens, connectors)
+    const problem = sheetProblem(sheet)
+    if (!sheet || problem) return { ...item, measure: '—', kpiSkippedWarning: problem ?? undefined }
+    const cells = sheet.cells
     const spec = kpiSpecOf(item, cells)
-    if (!spec) {
-      return { ...item, measure: '—', kpiReady: item.kpiReady, kpiSkippedWarning: undefined }
-    }
-    const result = computeKpi(cells, spec, golden.joinFanout)
+    if (!spec) return { ...item, measure: '—', kpiSkippedWarning: 'Aucune colonne de nombres' }
+    const result = computeKpi(cells, spec, sheet.joinFanout)
     return {
       ...item,
       measure: formatMeasure(result.value, spec.agg),
@@ -287,31 +292,42 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       item.chartKind && isChartKind(String(item.chartKind))
         ? (item.chartKind as ChartKind)
         : CHART_KINDS[0]
-    if (!sheet?.cells || sheet.cells.length < 2) {
+    const problem =
+      sheetProblem(sheet) ??
+      (PICKER_CHART_KINDS.includes(kind)
+        ? null
+        : `« ${CHART_KIND_LABELS[kind]} » n'est plus proposé : choisissez un autre type`)
+    if (!sheet?.cells || problem) {
       return {
         ...item,
         chartKind: kind,
-        chartSeries: undefined,
+        chartSeries: {
+          kind,
+          labels: [],
+          values: [],
+          total: 0,
+          skippedCells: 0,
+          reason: problem ?? undefined,
+        },
+        spark: undefined,
         w: CHART_W,
         h: CHART_H,
       }
     }
-    const headers = sheet.cells[0] ?? []
-    const numericGuess =
-      headers.find((h) => /montant|km|cout|coût|€/i.test(h)) ?? headers[headers.length - 1] ?? ''
-    const categoryGuess =
-      headers.find((h) => /zone|région|region|cat|type|id/i.test(h)) ?? headers[0] ?? ''
-    const seriesGuess =
-      headers.find((h) => h !== categoryGuess && /type|serie|series|cat/i.test(h)) ??
-      headers.find((h) => h !== categoryGuess && h !== numericGuess) ??
-      categoryGuess
+    // Guesses are only needed until the first computation: the choice is then stored.
+    const guess =
+      item.chartCategoryColumn && item.chartValueColumn && item.chartSeriesColumn
+        ? null
+        : defaultChartColumns(sheet.cells)
+    const category = item.chartCategoryColumn ?? guess?.category
+    const value = item.chartValueColumn ?? guess?.value
     const spec: ChartSpec = {
       kind,
-      categoryColumn: item.chartCategoryColumn ?? categoryGuess,
-      valueColumn: item.chartValueColumn ?? numericGuess,
-      seriesColumn: item.chartSeriesColumn ?? seriesGuess,
-      xColumn: item.chartXColumn ?? item.chartCategoryColumn ?? categoryGuess,
-      yColumn: item.chartYColumn ?? item.chartValueColumn ?? numericGuess,
+      categoryColumn: category,
+      valueColumn: value,
+      seriesColumn: item.chartSeriesColumn ?? guess?.series,
+      xColumn: item.chartXColumn ?? category,
+      yColumn: item.chartYColumn ?? value,
       agg: 'sum',
       bins: 5,
     }

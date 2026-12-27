@@ -27,6 +27,18 @@ export function parseNumber(raw: string): number | null {
   return Number.isFinite(n) ? n : null
 }
 
+const PLAIN_NUMBER = new Intl.NumberFormat('en-US', { useGrouping: false, maximumFractionDigits: 20 })
+
+/**
+ * Computed value stored in a cell: 15 significant digits like Excel, decimal comma, never
+ * rounded for display. Always readable back by `parseNumber`.
+ */
+export function numberToCell(value: number): string {
+  if (!Number.isFinite(value)) return ''
+  // `|| 0` turns -0 into 0.
+  return PLAIN_NUMBER.format(Number(value.toPrecision(15)) || 0).replace('.', ',')
+}
+
 export function isNumericColumn(cells: string[][], col: number): boolean {
   const values: string[] = []
   for (let r = 1; r < cells.length; r += 1) {
@@ -41,8 +53,15 @@ export function isNumericColumn(cells: string[][], col: number): boolean {
   return ok / values.length >= 0.8
 }
 
+/** Tables are replaced, never mutated in place, so each one is scanned at most once. */
+const numericColumnsCache = new WeakMap<string[][], string[]>()
+
 export function numericColumnNames(cells: string[][] | undefined): string[] {
   const headers = cells?.[0]
   if (!headers || !cells) return []
-  return headers.filter((_, i) => isNumericColumn(cells, i))
+  const cached = numericColumnsCache.get(cells)
+  if (cached) return cached
+  const names = headers.filter((_, i) => isNumericColumn(cells, i))
+  numericColumnsCache.set(cells, names)
+  return names
 }

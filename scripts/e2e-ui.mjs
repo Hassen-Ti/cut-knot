@@ -80,6 +80,8 @@ try {
 
   const browser = await chromium.launch({
     headless: true,
+    // e.g. msedge or chrome, when Playwright's own Chromium is not installed.
+    channel: process.env.E2E_BROWSER || undefined,
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
   })
   const page = await browser.newPage({
@@ -328,12 +330,12 @@ try {
     assert.ok(prov >= 1)
   })
 
-  await test('chart select cycles all 10 kinds with finite SVG', async () => {
+  await test('chart select cycles every offered kind with finite SVG', async () => {
     const select = page.getByTestId('chart-kind-select')
     assert.ok(await select.count())
     const options = await select.locator('option').all()
-    assert.equal(options.length, 10)
-    for (let i = 0; i < 10; i += 1) {
+    assert.equal(options.length, 7)
+    for (let i = 0; i < options.length; i += 1) {
       const value = await options[i].getAttribute('value')
       await select.selectOption(value)
       await sleep(80)

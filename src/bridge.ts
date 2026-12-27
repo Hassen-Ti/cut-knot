@@ -34,7 +34,7 @@ export type CutKnotBridge = {
   openFile: (options?: OpenFileOptions) => Promise<string | null>
   /** Native save dialog. Returns an absolute path or null. */
   saveFile: (options?: SaveFileOptions) => Promise<string | null>
-  /** Write UTF-8 text to an absolute path. */
+  /** Write UTF-8 text to an absolute path, in one step: on failure the old file is untouched. */
   writeFile: (filePath: string, contents: string) => Promise<boolean>
   /**
    * Read a file by absolute path as a latin1 binary string (one char per byte).

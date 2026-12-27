@@ -2,6 +2,7 @@
 
 import { goldenForgeLockKey, recomputeBoard, upgradeForgeLockKeys } from '../board/compute.ts'
 import { inboundSourceArrows, type BoardItem, type Connector } from '../board/model.ts'
+import type { JoinFanout } from '../csv/fanout.ts'
 import {
   emptyProject,
   parseProject,
@@ -28,6 +29,9 @@ export type WorkspaceState = {
   provenanceKpiId: string | null
   /** Absolute path of the open .cutknot project, when known. */
   projectPath: string | null
+  /** Grows with every change; differs from `savedRevision` while work is unsaved. */
+  revision: number
+  savedRevision: number
 }
 
 type HistorySnapshot = {
@@ -51,6 +55,8 @@ let state: WorkspaceState = {
   provenanceRows: [],
   provenanceKpiId: null,
   projectPath: null,
+  revision: 0,
+  savedRevision: 0,
 }
 
 /** Snapshots taken before mutating actions — keyed for undo from What I've done. */
@@ -86,14 +92,13 @@ function stamp(): string {
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
 }
 
+/** Tables are replaced, never mutated in place, so a snapshot can share them. */
 function cloneItems(items: BoardItem[]): BoardItem[] {
-  // Avoid structuredClone on 100k+ cell matrices (CPU + peak RAM).
-  return items.map((item) => ({
-    ...item,
-    cells: item.cells?.map((row) => row.slice()),
-    spark: item.spark ? item.spark.slice() : item.spark,
-    chartSeries: item.chartSeries ? structuredClone(item.chartSeries) : item.chartSeries,
-  }))
+  return items.map((item) => ({ ...item }))
+}
+
+function touched() {
+  return { revision: state.revision + 1 }
 }
 
 function pushHistory(logId: string) {
@@ -142,6 +147,7 @@ function logNewJoinNotes(prev: BoardItem[], next: BoardItem[]) {
   for (const item of next) {
     if (item.type === 'golden') {
       const before = prev.find((row) => row.id === item.id)
+      if (item.error && before?.error !== item.error) pushWorkspaceLog(item.error)
       if (item.joinNote && before?.joinNote !== item.joinNote) {
         pushWorkspaceLog(item.joinNote)
       }
@@ -154,7 +160,9 @@ function logNewJoinNotes(prev: BoardItem[], next: BoardItem[]) {
     }
     if (item.type === 'kpi') {
       const before = prev.find((row) => row.id === item.id)
-      if (item.kpiSkippedWarning && before?.kpiSkippedWarning !== item.kpiSkippedWarning) {
+      // A failed sheet is already logged once, under its own name.
+      const fromSheet = next.some((row) => row.error === item.kpiSkippedWarning)
+      if (item.kpiSkippedWarning && !fromSheet && before?.kpiSkippedWarning !== item.kpiSkippedWarning) {
         pushWorkspaceLog(item.kpiSkippedWarning)
       }
     }
@@ -165,7 +173,7 @@ function logNewJoinNotes(prev: BoardItem[], next: BoardItem[]) {
 export function applyWorkspaceItems(next: BoardItem[]) {
   const prev = state.items
   const computed = recomputeBoard(next, state.connectors)
-  state = { ...state, items: computed }
+  state = { ...state, ...touched(), items: computed }
   emit()
   logNewJoinNotes(prev, computed)
 }
@@ -173,13 +181,13 @@ export function applyWorkspaceItems(next: BoardItem[]) {
 export function applyWorkspaceConnectors(next: Connector[]) {
   const prev = state.items
   const computed = recomputeBoard(prev, next)
-  state = { ...state, connectors: next, items: computed }
+  state = { ...state, ...touched(), connectors: next, items: computed }
   emit()
   logNewJoinNotes(prev, computed)
 }
 
 export function setWorkspaceItemsRaw(items: BoardItem[]) {
-  state = { ...state, items }
+  state = { ...state, ...touched(), items }
   emit()
 }
 
@@ -191,14 +199,20 @@ export function patchWorkspaceItem(id: string, patch: Partial<BoardItem>) {
  * Apply Engine cells onto a Source or Golden.
  * Sources clear forge locks on downstream Goldens (fresh rejoin).
  * Goldens keep forgeLocked so KPI recompute uses the materialized table.
+ * `fanout`: columns of the new `cells` copied by a join; omit when they did not change.
  */
-export function applyEngineCells(id: string, cells: string[][] | undefined) {
+export function applyEngineCells(
+  id: string,
+  cells: string[][] | undefined,
+  fanout?: JoinFanout[],
+) {
   const target = state.items.find((item) => item.id === id)
   if (!target) return
+  const joinFanout = fanout ?? target.joinFanout
   if (target.type === 'source') {
     applyWorkspaceItems(
       state.items.map((item) => {
-        if (item.id === id) return { ...item, cells, error: undefined, stale: false }
+        if (item.id === id) return { ...item, cells, joinFanout, error: undefined, stale: false }
         if (item.type === 'golden' && item.forgeLocked) {
           const watches = inboundSourceArrows(item.id, state.items, state.connectors).some(
             (source) => source.id === id,
@@ -216,6 +230,8 @@ export function applyEngineCells(id: string, cells: string[][] | undefined) {
         ? {
             ...item,
             cells,
+            joinFanout,
+            error: undefined,
             joinStatus: undefined,
             stale: false,
             forgeLocked: true,
@@ -228,25 +244,39 @@ export function applyEngineCells(id: string, cells: string[][] | undefined) {
         : item,
     )
     const computed = recomputeBoard(locked, state.connectors)
-    state = { ...state, items: computed }
+    state = { ...state, ...touched(), items: computed }
     emit()
   }
 }
 
-/** Undo the mutation associated with a What I've done log entry. */
+/** Log entry ids that « Annuler » can still revert, most recent first. */
+export function undoableEntries(): string[] {
+  return history.map((h) => h.logId)
+}
+
+/** Undo the most recent action, whatever was only logged since. */
+export function undoLast(): boolean {
+  return history.length > 0 && undoLogEntry(history[0]!.logId)
+}
+
+/**
+ * Go back to just before a What I've done log entry. The snapshot predates every later
+ * action, so those are undone — and marked as such — too.
+ */
 export function undoLogEntry(logId: string): boolean {
   const idx = history.findIndex((h) => h.logId === logId)
   if (idx < 0) return false
   const snap = history[idx]!
-  history.splice(idx, 1)
+  const undone = new Set(history.splice(0, idx + 1).map((h) => h.logId))
   const computed = recomputeBoard(cloneItems(snap.items), structuredClone(snap.connectors))
   state = {
     ...state,
+    ...touched(),
     items: computed,
     connectors: structuredClone(snap.connectors),
     comments: structuredClone(snap.comments),
     log: state.log.map((entry) =>
-      entry.id === logId ? { ...entry, state: 'deleted' } : entry,
+      entry.id !== undefined && undone.has(entry.id) ? { ...entry, state: 'deleted' } : entry,
     ),
     provenanceRows: [],
     provenanceKpiId: null,
@@ -256,7 +286,7 @@ export function undoLogEntry(logId: string): boolean {
 }
 
 export function setComments(comments: PinnedComment[]) {
-  state = { ...state, comments }
+  state = { ...state, ...touched(), comments }
   emit()
 }
 
@@ -268,7 +298,7 @@ export function addPinnedComment(comment: Omit<PinnedComment, 'id' | 'createdAt'
     text: comment.text,
     createdAt: new Date().toISOString(),
   }
-  state = { ...state, comments: [...state.comments, entry] }
+  state = { ...state, ...touched(), comments: [...state.comments, entry] }
   emit()
   return entry
 }
@@ -300,11 +330,12 @@ export function toProject(zoom?: number): CutKnotProject {
 }
 
 export function loadProject(project: CutKnotProject, projectPath?: string | null) {
-  history.length = 0
+  // Compute first: if the file is damaged this throws and the open work is untouched.
   const computed = recomputeBoard(
     upgradeForgeLockKeys(project.items, project.connectors),
     project.connectors,
   )
+  history.length = 0
   state = {
     items: computed,
     connectors: project.connectors,
@@ -314,7 +345,19 @@ export function loadProject(project: CutKnotProject, projectPath?: string | null
     provenanceRows: [],
     provenanceKpiId: null,
     projectPath: projectPath ?? null,
+    revision: 0,
+    savedRevision: 0,
   }
+  emit()
+}
+
+export function hasUnsavedWork(): boolean {
+  return state.revision !== state.savedRevision
+}
+
+/** Call once the file is written, with the revision that was exported. */
+export function markProjectSaved(projectPath: string | null, revision: number) {
+  state = { ...state, projectPath, savedRevision: revision }
   emit()
 }
 
@@ -337,6 +380,8 @@ export function resetWorkspace() {
     provenanceRows: [],
     provenanceKpiId: null,
     projectPath: null,
+    revision: 0,
+    savedRevision: 0,
   }
   emit()
 }

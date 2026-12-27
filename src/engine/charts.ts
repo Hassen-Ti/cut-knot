@@ -1,7 +1,13 @@
 /** Pure chart series computation — JSON in/out, React SVG stays dumb. */
 
-import { onceCounter, type JoinFanout } from '../csv/fanout.ts'
-import { parseNumber } from '../csv/numbers.ts'
+import {
+  isOverlapColumn,
+  onceCounter,
+  OVERLAP_NOTE,
+  overlapReason,
+  type JoinFanout,
+} from '../csv/fanout.ts'
+import { numberToCell, numericColumnNames, parseNumber } from '../csv/numbers.ts'
 import type { EngineTable } from './types.ts'
 
 export const CHART_KINDS = [
@@ -18,6 +24,15 @@ export const CHART_KINDS = [
 ] as const
 
 export type ChartKind = (typeof CHART_KINDS)[number]
+
+/** Kinds offered on screen. The others still give wrong or empty drawings. */
+export const PICKER_CHART_KINDS: readonly ChartKind[] = CHART_KINDS.filter(
+  (kind) => kind !== 'waterfall' && kind !== 'scatter' && kind !== 'heatmap',
+)
+
+/** Beyond these, bars are folded into « Autres » and lines are cut (with a note). */
+export const MAX_BARS = 50
+export const MAX_LINE_POINTS = 500
 
 export const CHART_KIND_LABELS: Record<ChartKind, string> = {
   bar_vertical: 'Barres verticales',
@@ -67,9 +82,13 @@ export type ChartSeriesResult = {
   series?: Array<{ name: string; values: number[] }>
   points?: ChartPoint[]
   heat?: ChartHeatCell[]
-  /** Reconciles with underlying table totals. */
+  /** Measure of the whole table, each joined row counted once — not the sum of `values`. */
   total: number
   skippedCells: number
+  /** Shown under the chart: groups that overlap, categories cut. */
+  note?: string
+  /** Why there is nothing to draw. */
+  reason?: string
 }
 
 function headersOf(cells: EngineTable): string[] {
@@ -97,25 +116,43 @@ function aggValues(nums: number[], agg: ChartAgg): number {
   }
 }
 
+type Grouped = {
+  labels: string[]
+  values: number[]
+  skipped: number
+  total: number
+  /** A joined row counts in several groups: they do not add up. */
+  overlap: boolean
+}
+
+/** `fold` merges categories into one bucket, recounted from the rows rather than summed. */
 function groupNumeric(
   cells: EngineTable,
   categoryColumn: string,
   valueColumn: string,
   agg: ChartAgg,
   fanout?: JoinFanout[],
-): { labels: string[]; values: number[]; skipped: number; total: number } {
+  fold?: { keep: Set<string>; label: string },
+): Grouped {
   const headers = headersOf(cells)
   const cIdx = colIndex(headers, categoryColumn)
   const vIdx = colIndex(headers, valueColumn)
   if (cIdx < 0 || vIdx < 0) {
-    return { labels: [], values: [], skipped: 0, total: 0 }
+    return { labels: [], values: [], skipped: 0, total: 0, overlap: false }
   }
   const order: string[] = []
   const buckets = new Map<string, number[]>()
   const once = onceCounter(headers, valueColumn, fanout)
+  const onceOverall = onceCounter(headers, valueColumn, fanout)
+  const overall: number[] = []
+  let counted = 0
   let skipped = 0
+  let folded = false
   for (const row of cells.slice(1)) {
-    const key = String(row[cIdx] ?? '')
+    const category = String(row[cIdx] ?? '')
+    const isFolded = fold !== undefined && !fold.keep.has(category)
+    // Prefixed so a real category named like the bucket stays apart.
+    const key = isFolded ? 'f' : `c${category}`
     const n = parseNumber(String(row[vIdx] ?? ''))
     if (n === null) {
       if (String(row[vIdx] ?? '').trim() !== '') skipped += 1
@@ -127,19 +164,57 @@ function groupNumeric(
     }
     if (!buckets.has(key)) {
       buckets.set(key, [])
-      order.push(key)
+      if (isFolded) folded = true
+      else order.push(key)
     }
     if (agg === 'count') {
       buckets.get(key)!.push(1)
-    } else if (n !== null && once(row, agg === 'avg' ? key : '')) {
-      buckets.get(key)!.push(n)
+      overall.push(1)
+      counted += 1
+    } else if (n !== null) {
+      if (onceOverall(row)) overall.push(n)
+      if (once(row, key)) {
+        buckets.get(key)!.push(n)
+        counted += 1
+      }
     }
   }
-  const labels = order
-  const values = labels.map((k) => aggValues(buckets.get(k) ?? [], agg === 'count' ? 'sum' : agg))
-  const total = values.reduce((a, b) => a + b, 0)
-  return { labels, values, skipped, total }
+  if (folded) order.push('f')
+  const bucketAgg = agg === 'count' ? 'sum' : agg
+  return {
+    labels: order.map((k) => (k === 'f' ? fold!.label : k.slice(1))),
+    values: order.map((k) => aggValues(buckets.get(k) ?? [], bucketAgg)),
+    skipped,
+    total: aggValues(overall, bucketAgg),
+    overlap: counted > overall.length,
+  }
 }
+
+/** Keeps the `max` largest categories (in table order) and folds the others into « Autres ». */
+function groupTop(
+  cells: EngineTable,
+  categoryColumn: string,
+  valueColumn: string,
+  agg: ChartAgg,
+  max: number,
+  fanout?: JoinFanout[],
+): Grouped {
+  const all = groupNumeric(cells, categoryColumn, valueColumn, agg, fanout)
+  if (all.labels.length <= max) return all
+  const keep = new Set(
+    all.labels
+      .map((label, i) => ({ label, size: Math.abs(all.values[i]!) }))
+      .sort((a, b) => b.size - a.size)
+      .slice(0, max)
+      .map((p) => p.label),
+  )
+  const label = `Autres (${all.labels.length - max})`
+  return groupNumeric(cells, categoryColumn, valueColumn, agg, fanout, { keep, label })
+}
+
+const overlapNote = (overlap: boolean) => (overlap ? `Attention : ${OVERLAP_NOTE}` : undefined)
+
+const MAX_STACK_SERIES = 8
 
 function stackedSeries(
   cells: EngineTable,
@@ -157,13 +232,27 @@ function stackedSeries(
     return { kind: 'bar_stacked', labels: [], values: [], series: [], total: 0, skippedCells: 0 }
   }
   const catOrder: string[] = []
-  const seriesOrder: string[] = []
+  const seriesOrder = new Set<string>()
   const buckets = new Map<string, Map<string, number[]>>()
   const once = onceCounter(headers, valueColumn, fanout)
+  const onceOverall = onceCounter(headers, valueColumn, fanout)
+  const overall: number[] = []
+  let counted = 0
+  // Fold rare categories and series first, so the drawing stays readable.
+  const topOf = (column: string, max: number) => {
+    const top = groupTop(cells, column, valueColumn, agg, max, fanout)
+    const all = new Set(cells.slice(1).map((row) => String(row[colIndex(headers, column)] ?? '')))
+    if (all.size <= max) return { keep: all, label: '' }
+    return { keep: new Set(top.labels.slice(0, max)), label: top.labels[max] ?? 'Autres' }
+  }
+  const cats = topOf(categoryColumn, MAX_BARS)
+  const sers = topOf(seriesColumn, MAX_STACK_SERIES)
   let skipped = 0
   for (const row of cells.slice(1)) {
-    const cat = String(row[cIdx] ?? '')
-    const ser = String(row[sIdx] ?? '')
+    const rawCat = String(row[cIdx] ?? '')
+    const rawSer = String(row[sIdx] ?? '')
+    const cat = cats.keep.has(rawCat) ? rawCat : cats.label
+    const ser = sers.keep.has(rawSer) ? rawSer : sers.label
     const n = parseNumber(String(row[vIdx] ?? ''))
     if (n === null) {
       if (String(row[vIdx] ?? '').trim() !== '') skipped += 1
@@ -176,17 +265,28 @@ function stackedSeries(
     const inner = buckets.get(cat)!
     if (!inner.has(ser)) {
       inner.set(ser, [])
-      if (!seriesOrder.includes(ser)) seriesOrder.push(ser)
+      seriesOrder.add(ser)
     }
-    if (once(row, agg === 'avg' ? `${cat}\0${ser}` : '')) inner.get(ser)!.push(n)
+    if (onceOverall(row)) overall.push(n)
+    if (once(row, `${cat}\0${ser}`)) {
+      inner.get(ser)!.push(n)
+      counted += 1
+    }
   }
-  const series = seriesOrder.map((name) => ({
+  const series = [...seriesOrder].map((name) => ({
     name,
     values: catOrder.map((cat) => aggValues(buckets.get(cat)?.get(name) ?? [], agg)),
   }))
   const values = catOrder.map((_, i) => series.reduce((sum, s) => sum + (s.values[i] ?? 0), 0))
-  const total = values.reduce((a, b) => a + b, 0)
-  return { kind: 'bar_stacked', labels: catOrder, values, series, total, skippedCells: skipped }
+  return {
+    kind: 'bar_stacked',
+    labels: catOrder,
+    values,
+    series,
+    total: aggValues(overall, agg),
+    skippedCells: skipped,
+    note: overlapNote(counted > overall.length),
+  }
 }
 
 function scatterPoints(
@@ -248,7 +348,6 @@ function histogramBins(
   if (nums.length === 0) {
     return { kind: 'histogram', labels: [], values: [], total: 0, skippedCells: skipped }
   }
-  const binCount = Math.max(1, Math.min(20, Math.floor(bins) || 5))
   let min = nums[0]!
   let max = nums[0]!
   for (let i = 1; i < nums.length; i += 1) {
@@ -256,7 +355,11 @@ function histogramBins(
     if (n < min) min = n
     if (n > max) max = n
   }
+  const binCount = max === min ? 1 : Math.max(1, Math.min(20, Math.floor(bins) || 5))
   const width = max === min ? 1 : (max - min) / binCount
+  // Enough decimals to tell two neighbouring bounds apart, however small the amounts.
+  const decimals = Math.min(15, Math.max(0, 1 - Math.floor(Math.log10(width))))
+  const bound = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: decimals })
   const counts = Array.from({ length: binCount }, () => 0)
   for (const n of nums) {
     let idx = Math.floor((n - min) / width)
@@ -265,17 +368,12 @@ function histogramBins(
     counts[idx]! += 1
   }
   const labels = counts.map((_, i) => {
-    const a = min + i * width
+    if (max === min) return numberToCell(min)
     const b = i === binCount - 1 ? max : min + (i + 1) * width
-    return `${formatShort(a)}–${formatShort(b)}`
+    return `${bound.format(min + i * width)} à ${bound.format(b)}`
   })
   const total = counts.reduce((a, b) => a + b, 0)
   return { kind: 'histogram', labels, values: counts, total, skippedCells: skipped }
-}
-
-function formatShort(n: number): string {
-  if (Number.isInteger(n)) return String(n)
-  return n.toFixed(1)
 }
 
 function donutShares(
@@ -285,25 +383,38 @@ function donutShares(
   agg: ChartAgg,
   fanout?: JoinFanout[],
 ): ChartSeriesResult {
-  const grouped = groupNumeric(cells, categoryColumn, valueColumn, agg, fanout)
-  const pairs = grouped.labels.map((label, i) => ({ label, value: grouped.values[i]! }))
-  pairs.sort((a, b) => b.value - a.value)
-  const top = pairs.slice(0, 5)
-  const rest = pairs.slice(5)
-  const autres = rest.reduce((s, p) => s + p.value, 0)
+  const all = groupNumeric(cells, categoryColumn, valueColumn, agg, fanout)
+  if (all.values.some((v) => v < 0)) {
+    return {
+      kind: 'donut',
+      labels: [],
+      values: [],
+      total: all.total,
+      skippedCells: all.skipped,
+      reason: 'Un donut ne peut pas montrer de valeurs négatives : choisissez des barres',
+    }
+  }
+  const top = all.labels
+    .map((label, i) => ({ label, value: all.values[i]! }))
+    .sort((a, b) => b.value - a.value)
+    .slice(0, 5)
   const labels = top.map((p) => p.label)
   const values = top.map((p) => p.value)
-  if (rest.length > 0) {
+  if (all.labels.length > 5) {
+    const folded = groupNumeric(cells, categoryColumn, valueColumn, agg, fanout, {
+      keep: new Set(labels),
+      label: 'Autres',
+    })
     labels.push('Autres')
-    values.push(autres)
+    values.push(folded.values[folded.values.length - 1]!)
   }
-  const total = values.reduce((a, b) => a + b, 0)
   return {
     kind: 'donut',
     labels,
     values,
-    total,
-    skippedCells: grouped.skipped,
+    total: all.total,
+    skippedCells: all.skipped,
+    note: overlapNote(all.overlap),
   }
 }
 
@@ -326,6 +437,8 @@ function heatmapGrid(
   const colOrder: string[] = []
   const buckets = new Map<string, number[]>()
   const once = onceCounter(headers, valueColumn, fanout)
+  const onceOverall = onceCounter(headers, valueColumn, fanout)
+  const overall: number[] = []
   let skipped = 0
   for (const row of cells.slice(1)) {
     const r = String(row[rIdx] ?? '')
@@ -339,7 +452,8 @@ function heatmapGrid(
     if (!colOrder.includes(c)) colOrder.push(c)
     const key = `${r}\0${c}`
     if (!buckets.has(key)) buckets.set(key, [])
-    if (once(row, agg === 'avg' ? key : '')) buckets.get(key)!.push(n)
+    if (onceOverall(row)) overall.push(n)
+    if (once(row, key)) buckets.get(key)!.push(n)
   }
   const heat: ChartHeatCell[] = []
   const values: number[] = []
@@ -350,7 +464,7 @@ function heatmapGrid(
       values.push(v)
     }
   }
-  const total = values.reduce((a, b) => a + b, 0)
+  const total = aggValues(overall, agg)
   return {
     kind: 'heatmap',
     labels: rowOrder.flatMap((r) => colOrder.map((c) => `${r}×${c}`)),
@@ -410,13 +524,36 @@ export function computeChartSeries(
   fanout?: JoinFanout[],
 ): ChartSeriesResult {
   const agg = spec.agg ?? 'sum'
-  const empty = (kind: ChartKind): ChartSeriesResult => ({
+  const empty = (kind: ChartKind, reason = 'Choisissez les colonnes du graphique'): ChartSeriesResult => ({
     kind,
     labels: [],
     values: [],
     total: 0,
     skippedCells: 0,
+    reason,
   })
+
+  const headers = headersOf(cells)
+  const used =
+    spec.kind === 'scatter'
+      ? [spec.xColumn, spec.yColumn]
+      : spec.kind === 'histogram'
+        ? [spec.valueColumn]
+        : spec.kind === 'bar_stacked' || spec.kind === 'heatmap'
+          ? [spec.categoryColumn, spec.seriesColumn, spec.valueColumn]
+          : [spec.categoryColumn, spec.valueColumn]
+  const absent = used.find((column) => column !== undefined && column !== '' && !headers.includes(column))
+  if (absent !== undefined) return empty(spec.kind, `Colonne « ${absent} » introuvable`)
+  if (agg !== 'count' && isOverlapColumn(spec.valueColumn, fanout)) {
+    // Subtotals can be drawn one per bar, but never merged or shared out.
+    const oneRowPerBar =
+      new Set(cells.slice(1).map((row) => row[colIndex(headers, spec.categoryColumn)] ?? '')).size ===
+      cells.length - 1
+    const simple = spec.kind === 'bar_vertical' || spec.kind === 'bar_horizontal' || spec.kind === 'line' || spec.kind === 'area'
+    if (!simple || !oneRowPerBar || cells.length - 1 > MAX_BARS) {
+      return empty(spec.kind, overlapReason(spec.valueColumn!))
+    }
+  }
 
   switch (spec.kind) {
     case 'bar_vertical':
@@ -424,13 +561,24 @@ export function computeChartSeries(
     case 'line':
     case 'area': {
       if (!spec.categoryColumn || !spec.valueColumn) return empty(spec.kind)
-      const g = groupNumeric(cells, spec.categoryColumn, spec.valueColumn, agg, fanout)
+      const isLine = spec.kind === 'line' || spec.kind === 'area'
+      const g = isLine
+        ? groupNumeric(cells, spec.categoryColumn, spec.valueColumn, agg, fanout)
+        : groupTop(cells, spec.categoryColumn, spec.valueColumn, agg, MAX_BARS, fanout)
+      if (g.labels.length === 0) return empty(spec.kind, `Aucun nombre dans « ${spec.valueColumn} »`)
+      // An « Autres » point would break the order of a line: cut it and say so.
+      const cut = isLine && g.labels.length > MAX_LINE_POINTS
+      const notes = [
+        overlapNote(g.overlap || isOverlapColumn(spec.valueColumn, fanout)),
+        cut ? `${MAX_LINE_POINTS} premiers points sur ${g.labels.length}` : undefined,
+      ].filter(Boolean)
       return {
         kind: spec.kind,
-        labels: g.labels,
-        values: g.values.map((v) => (Number.isFinite(v) ? v : 0)),
+        labels: cut ? g.labels.slice(0, MAX_LINE_POINTS) : g.labels,
+        values: cut ? g.values.slice(0, MAX_LINE_POINTS) : g.values,
         total: g.total,
         skippedCells: g.skipped,
+        note: notes.length > 0 ? notes.join(' · ') : undefined,
       }
     }
     case 'bar_stacked': {
@@ -478,6 +626,36 @@ export function computeChartSeries(
 
 export function isChartKind(value: string): value is ChartKind {
   return (CHART_KINDS as readonly string[]).includes(value)
+}
+
+const ID_HEADER = /(^|[\s_-])id([\s_-]|$)|^(n°|réf|ref|code)/i
+
+/**
+ * Columns a new chart starts with: a real amount, split by a text column whose values repeat.
+ * An identifier (one bar per row) is only used when there is nothing else.
+ */
+export function defaultChartColumns(cells: EngineTable): {
+  category: string
+  value: string
+  series: string
+} {
+  const headers = headersOf(cells)
+  const numeric = numericColumnNames(cells).filter((h) => !ID_HEADER.test(h))
+  const value =
+    numeric.find((h) => /montant|co[uû]t|prix|€/i.test(h)) ??
+    numeric[numeric.length - 1] ??
+    headers[headers.length - 1] ??
+    ''
+  const rows = cells.length - 1
+  const others = headers.filter((h) => h !== value)
+  const repeats = (header: string) => {
+    const idx = headers.indexOf(header)
+    return new Set(cells.slice(1).map((row) => row[idx] ?? '')).size < rows
+  }
+  const text = others.filter((h) => !ID_HEADER.test(h) && !numeric.includes(h))
+  const ranked = [...text.filter(repeats), ...text, ...others]
+  const category = ranked[0] ?? headers[0] ?? ''
+  return { category, value, series: ranked.find((h) => h !== category) ?? category }
 }
 
 /** Index of chart kind in the 1/10 selector (1-based). */

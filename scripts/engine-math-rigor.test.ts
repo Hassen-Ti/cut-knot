@@ -48,7 +48,7 @@ function sourceItem(id: string, cells: string[][]): BoardItem {
 }
 
 function goldenItem(id: string, cells: string[][]): BoardItem {
-  return { id, type: 'golden', x: 0, y: 0, w: 100, h: 36, text: id, cells, lostRows: 0 }
+  return { id, type: 'golden', x: 0, y: 0, w: 100, h: 36, text: id, cells }
 }
 
 function cellsSnapshot(cells: string[][] | undefined): string {
@@ -672,7 +672,12 @@ describe('Chart kinds — edge datasets', () => {
           assert.ok(Number.isFinite(series.total))
         }
         const viaEng = engineDispatch({ op: 'compute_chart', cells, spec })
-        assert.ok(viaEng.ok && viaEng.op === 'compute_chart')
+        assert.equal(viaEng.op, 'compute_chart')
+        // Nothing drawn from real rows is an error with a reason, never a silent « ok ».
+        assert.equal(viaEng.ok, edge === 'empty' || series.reason === undefined)
+        if (kind === 'scatter') assert.equal(viaEng.ok, edge === 'empty' || edge === 'ident')
+        else if (kind === 'donut') assert.equal(viaEng.ok, edge !== 'neg')
+        else assert.equal(viaEng.ok, true)
       })
     }
   }
@@ -806,17 +811,17 @@ describe('Persistence, CSV, XLSX', () => {
   })
 
   rigorIt('parseProject rejects invalid JSON', () => {
-    assert.throws(() => parseProject('{not json'), /JSON|Unexpected/)
+    assert.throws(() => parseProject('{not json'), /illisible/)
   })
 
   rigorIt('parseProject rejects wrong kind', () => {
-    assert.throws(() => parseProject(JSON.stringify({ version: 1, kind: 'other', items: [], connectors: [], log: [] })), /kind/)
+    assert.throws(() => parseProject(JSON.stringify({ version: 1, kind: 'other', items: [], connectors: [], log: [] })), /pas un projet/)
   })
 
   rigorIt('parseProject rejects bad version', () => {
     assert.throws(
       () => parseProject(JSON.stringify({ version: 99, kind: 'cutknot', items: [], connectors: [], log: [] })),
-      /version/,
+      /mettez Cut Knot à jour/,
     )
   })
 

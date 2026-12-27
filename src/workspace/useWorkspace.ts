@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from 'react'
 import type { BoardItem, Connector } from '../board/model.ts'
+import type { JoinFanout } from '../csv/fanout.ts'
 import type { PinnedComment } from '../engine/project.ts'
 import {
   addPinnedComment,
@@ -27,7 +28,8 @@ function snapshot(): WorkspaceState {
 export type WorkspaceApi = WorkspaceState & {
   applyItems: (next: BoardItem[]) => void
   applyConnectors: (next: Connector[]) => void
-  applyCells: (id: string, cells: string[][] | undefined) => void
+  /** `fanout`: pass the engine's `result.fanout` along with its `result.cells`. */
+  applyCells: (id: string, cells: string[][] | undefined, fanout?: JoinFanout[]) => void
   pushLog: (action: string, state?: TimelineEntry['state']) => void
   /** Snapshot + log before a reversible Forge/AI mutation. */
   beginUndoable: (action: string, state?: TimelineEntry['state']) => string
@@ -51,9 +53,12 @@ export function useWorkspace(): WorkspaceApi {
     applyWorkspaceConnectors(next)
   }, [])
 
-  const applyCells = useCallback((id: string, cells: string[][] | undefined) => {
-    applyEngineCells(id, cells)
-  }, [])
+  const applyCells = useCallback(
+    (id: string, cells: string[][] | undefined, fanout?: JoinFanout[]) => {
+      applyEngineCells(id, cells, fanout)
+    },
+    [],
+  )
 
   const pushLog = useCallback((action: string, entryState?: TimelineEntry['state']) => {
     pushWorkspaceLog(action, entryState)

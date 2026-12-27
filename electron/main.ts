@@ -1,4 +1,5 @@
 import { app, BrowserWindow, Menu, ipcMain, dialog } from 'electron'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { IPC } from './ipc.ts'
@@ -79,6 +80,43 @@ function asWatchEvent(eventType: string): FileWatchEvent {
   return 'change'
 }
 
+/** The target is replaced in one step, so a crash or a full disk never leaves half a project. */
+async function writeFileAtomic(filePath: string, contents: string) {
+  // Follow links: renaming over one would replace the link, not the file.
+  const target = await fs.promises.realpath(filePath).catch(() => filePath)
+  const temp = path.join(path.dirname(target), `.cutknot-${randomUUID()}.tmp`)
+  try {
+    const handle = await fs.promises.open(temp, 'wx')
+    try {
+      await handle.writeFile(contents, 'utf8')
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    await renameOver(temp, target)
+  } catch (error) {
+    await fs.promises.rm(temp, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
+/** On Windows an antivirus or a sync tool may hold the target for a moment. */
+async function renameOver(from: string, to: string) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await fs.promises.rename(from, to)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? ''
+      if (attempt === 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(code)) throw error
+      await new Promise((resolve) => setTimeout(resolve, attempt * 50))
+    }
+  }
+}
+
+function isHarnessRun() {
+  return process.env.CUT_KNOT_SMOKE === '1' || Boolean(process.env.CUT_KNOT_SCREENSHOT)
+}
+
 function registerBridge() {
   ipcMain.handle(IPC.openFile, async (event, options?: OpenFileOptions) => {
     if (process.env.CUT_KNOT_SMOKE === '1' && process.env.CUT_KNOT_SMOKE_FILE) {
@@ -122,7 +160,7 @@ function registerBridge() {
       throw new Error('writeFile contents must be a string')
     }
     await fs.promises.mkdir(path.dirname(absolute), { recursive: true })
-    await fs.promises.writeFile(absolute, contents, 'utf8')
+    await writeFileAtomic(absolute, contents)
     return true
   })
 
@@ -221,6 +259,23 @@ async function createWindow() {
     win.show()
   })
 
+  // The page refuses to unload while work is unsaved; without this the window would just not close.
+  win.webContents.on('will-prevent-unload', (event) => {
+    const leave =
+      isHarnessRun() ||
+      dialog.showMessageBoxSync(win, {
+        type: 'warning',
+        title: 'Cut Knot',
+        message: 'Travail non enregistré',
+        detail: 'Les changements depuis le dernier enregistrement seront perdus.',
+        buttons: ['Quitter sans enregistrer', 'Rester'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      }) === 0
+    if (leave) event.preventDefault()
+  })
+
   if (process.env.CUT_KNOT_SMOKE === '1') {
     win.webContents.on('render-process-gone', (_event, details) => {
       console.error('render-process-gone', details)
@@ -240,7 +295,7 @@ async function createWindow() {
   }
   await win.webContents.executeJavaScript('document.readyState')
 
-  if (process.env.CUT_KNOT_SMOKE === '1' || process.env.CUT_KNOT_SCREENSHOT) {
+  if (isHarnessRun()) {
     const { runDesktopHarness } = await import('./harness.ts')
     await runDesktopHarness(win)
   }

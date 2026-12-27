@@ -1,4 +1,4 @@
-import { onceCounter, type JoinFanout } from './fanout.ts'
+import { isOverlapColumn, onceCounter, overlapReason, type JoinFanout } from './fanout.ts'
 import { numericColumnNames, parseNumber } from './numbers.ts'
 
 export const KPI_AGGS = ['sum', 'mean', 'count', 'ratio'] as const
@@ -37,7 +37,15 @@ export type KpiResult = {
   repeatedCells?: number
   /** Ratio only: rows left out because their denominator is blank. */
   blankDenominatorRows?: number
+  /** Why there is no value — always set when `value` is null. */
+  reason?: string
 }
+
+const missing = (column: string | undefined): KpiResult => ({
+  value: null,
+  skippedCells: 0,
+  reason: column ? `Colonne « ${column} » introuvable` : 'Aucune colonne choisie',
+})
 
 /**
  * Ratio = SUM(A)/SUM(B) over rows where both A and B parse, so numerator and
@@ -48,15 +56,25 @@ export function computeKpi(
   spec: KpiSpec,
   fanout?: JoinFanout[],
 ): KpiResult {
-  if (!cells || cells.length < 2 || !cells[0]) return { value: null, skippedCells: 0 }
+  if (!cells || cells.length < 2 || !cells[0]) {
+    return { value: null, skippedCells: 0, reason: 'Aucune ligne à calculer' }
+  }
   const headers = cells[0]
+  if (spec.agg !== 'count') {
+    const overlapping = [spec.column, spec.numerator, spec.denominator].find((c) =>
+      isOverlapColumn(c, fanout),
+    )
+    if (overlapping && cells.length > 2) {
+      return { value: null, skippedCells: 0, reason: overlapReason(overlapping) }
+    }
+  }
 
   switch (spec.agg) {
     case 'sum':
     case 'mean':
     case 'count': {
       const idx = columnIndex(headers, spec.column)
-      if (idx < 0) return { value: null, skippedCells: 0 }
+      if (idx < 0) return missing(spec.column)
       const once = onceCounter(headers, spec.column, fanout)
       let skippedCells = 0
       let repeatedCells = 0
@@ -76,13 +94,16 @@ export function computeKpi(
         }
       }
       if (spec.agg === 'count') return { value: count, skippedCells, repeatedCells }
-      if (count === 0) return { value: null, skippedCells, repeatedCells }
+      if (count === 0) {
+        return { value: null, skippedCells, repeatedCells, reason: `Aucun nombre dans « ${spec.column} »` }
+      }
       return { value: spec.agg === 'mean' ? sum / count : sum, skippedCells, repeatedCells }
     }
     case 'ratio': {
       const idxA = columnIndex(headers, spec.numerator)
       const idxB = columnIndex(headers, spec.denominator)
-      if (idxA < 0 || idxB < 0) return { value: null, skippedCells: 0 }
+      if (idxA < 0) return missing(spec.numerator)
+      if (idxB < 0) return missing(spec.denominator)
       const onceA = onceCounter(headers, spec.numerator, fanout)
       const onceB = onceCounter(headers, spec.denominator, fanout)
       let sumA = 0
@@ -123,6 +144,7 @@ export function computeKpi(
         skippedByColumn,
         repeatedCells,
         blankDenominatorRows,
+        reason: sumB === 0 ? `Division impossible : total de « ${spec.denominator} » nul` : undefined,
       }
     }
     default: {
@@ -132,22 +154,28 @@ export function computeKpi(
   }
 }
 
+// Building an Intl formatter costs far more than using one: keep a single instance each.
+const COUNT_FORMAT = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 0 })
+const RATIO_FORMAT = new Intl.NumberFormat('fr-FR', {
+  maximumFractionDigits: 2,
+  minimumFractionDigits: 2,
+})
+const SUM_FORMAT = new Intl.NumberFormat('fr-FR', {
+  maximumFractionDigits: 2,
+  minimumFractionDigits: 0,
+})
+
+/** Display only: never store the result back into a table. */
 export function formatMeasure(value: number | null, agg: KpiAgg): string {
   if (value == null || !Number.isFinite(value)) return '—'
   switch (agg) {
     case 'count':
-      return new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 0 }).format(value)
+      return COUNT_FORMAT.format(value)
     case 'ratio':
-      return new Intl.NumberFormat('fr-FR', {
-        maximumFractionDigits: 2,
-        minimumFractionDigits: 2,
-      }).format(value)
+      return RATIO_FORMAT.format(value)
     case 'sum':
     case 'mean':
-      return new Intl.NumberFormat('fr-FR', {
-        maximumFractionDigits: 2,
-        minimumFractionDigits: 0,
-      }).format(value)
+      return SUM_FORMAT.format(value)
     default: {
       const _exhaustive: never = agg
       return _exhaustive
@@ -160,12 +188,12 @@ export function measureFromGolden(cells: string[][] | undefined, spec: KpiSpec |
   return formatMeasure(computeKpi(cells, spec).value, spec.agg)
 }
 
-/** Everything the measure leaves out, in one line — undefined when nothing was. */
+/** Why there is no value, and everything left out, in one line — undefined when nothing to say. */
 export function kpiSkippedWarning(
   result: KpiResult,
   spec: KpiSpec | null,
 ): string | undefined {
-  const parts: string[] = []
+  const parts: string[] = result.reason ? [result.reason] : []
   const skipped = (count: number, column: string | undefined) => {
     const noun = count === 1 ? 'valeur non numérique ignorée' : 'valeurs non numériques ignorées'
     parts.push(`${count} ${noun}${column ? ` (${column})` : ''}`)

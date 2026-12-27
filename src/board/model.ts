@@ -6,6 +6,21 @@ export type ItemType = 'arrow' | 'source' | 'golden' | 'kpi' | 'chart'
 export type SourceView = 'chip' | 'apercu'
 export type JoinStatus = 'no-key'
 
+/** What the last join did, shown on the Golden so the user can check it. */
+export type JoinReport = {
+  /** Main table: every one of its rows is kept. */
+  main: string
+  other: string
+  /** Shared column, or « A = B » when the headers differ. */
+  key: string
+  /** Rows of `other` that shared a key and were added together. */
+  duplicates: number
+  /** Rows of `main` that found nothing in `other`. */
+  unmatched: number
+  /** Rows of `other` that no row of `main` asked for. */
+  unused: number
+}
+
 export type BoardItem = {
   id: string
   type: ItemType
@@ -21,6 +36,7 @@ export type BoardItem = {
   chartKind?: 'spark' | 'bars' | ChartKind
   filePath?: string
   stale?: boolean
+  /** Source: unreadable file. Golden: why it could not be built — it then has no cells. */
   error?: string
   joinStatus?: JoinStatus
   /** Visible What I've done line when the last join aggregated right-side duplicates. */
@@ -60,8 +76,8 @@ export type BoardItem = {
   chartYColumn?: string
   /** Computed chart series (engine). */
   chartSeries?: ChartSeriesResult
-  /** Zero-loss badge for mini sheets (orphanRightRows on last join). */
-  lostRows?: number
+  /** Golden built from two Sources. */
+  joinReport?: JoinReport
 }
 
 export type Connector = {
@@ -80,7 +96,7 @@ export const APERCU_H = 200
 export const GOLDEN_APERCU_W = 420
 export const GOLDEN_APERCU_H = 230
 export const KPI_W = 280
-export const KPI_H = 200
+export const KPI_H = 220
 export const CHART_W = 320
 export const CHART_H = 240
 export const ZOOM_MIN = 0.25
@@ -107,7 +123,7 @@ export function goldenDims(view: SourceView, text: string) {
 }
 
 export function goldenChipLabel(item: BoardItem) {
-  if (item.joinStatus === 'no-key') return 'no join key'
+  if (item.joinStatus === 'no-key') return 'Aucune colonne commune'
   if (/feuille propre/i.test(item.text) || item.text.startsWith('Golden')) return item.text
   return `Feuille propre (Golden)`
 }
@@ -201,6 +217,21 @@ export function isSpreadsheetFileName(name: string) {
   return lower.endsWith('.csv') || lower.endsWith('.xlsx')
 }
 
+/** Why an arrow cannot be drawn, or null. `exceptId` is the arrow being moved. */
+export function connectorRefusal(
+  connectors: Connector[],
+  fromId: string,
+  toId: string,
+  exceptId?: string,
+): string | null {
+  if (fromId === toId) return 'Une flèche doit relier deux blocs différents'
+  const duplicate = connectors.some(
+    (c) => c.id !== exceptId && c.fromId === fromId && c.toId === toId,
+  )
+  return duplicate ? 'Ces deux blocs sont déjà reliés' : null
+}
+
+/** Sources feeding a Golden, each one once even if an old project holds a double arrow. */
 export function inboundSourceArrows(
   goldenId: string,
   items: BoardItem[],
@@ -211,23 +242,9 @@ export function inboundSourceArrows(
   for (const connector of connectors) {
     if (connector.toId !== goldenId) continue
     const from = byId.get(connector.fromId)
-    if (from?.type === 'source') inbound.push(from)
+    if (from?.type === 'source' && !inbound.includes(from)) inbound.push(from)
   }
   return inbound
-}
-
-export function inboundGolden(
-  kpiId: string,
-  items: BoardItem[],
-  connectors: Connector[],
-): BoardItem | undefined {
-  const byId = new Map(items.map((it) => [it.id, it]))
-  for (const connector of connectors) {
-    if (connector.toId !== kpiId) continue
-    const from = byId.get(connector.fromId)
-    if (from?.type === 'golden') return from
-  }
-  return undefined
 }
 
 /** Sheet (Golden or Source) feeding a chart / KPI. */

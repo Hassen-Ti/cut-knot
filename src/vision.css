@@ -397,9 +397,107 @@ body {
   color: #64748b;
   border-top: 1px solid #f1f5f9;
 }
-.board-zero-loss {
-  color: #166534;
-  font-weight: 600;
+.board-item .board-source-error {
+  padding: 4px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.board-golden-hint {
+  padding: 4px;
+  font-size: 11px;
+  color: #64748b;
+}
+.board-golden.is-apercu .board-golden-hint {
+  padding: 18px 8px;
+  font-size: 12px;
+  text-align: center;
+}
+.board-join-report {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #475569;
+  overflow-wrap: anywhere;
+}
+.board-golden.is-apercu .board-join-report {
+  padding: 8px 12px 0;
+}
+.board-join-report .is-warning,
+.board-kpi-warning {
+  color: #92400e;
+}
+
+/* Messages and empty Board */
+.board-message {
+  position: absolute;
+  left: 50%;
+  bottom: 64px;
+  z-index: 40;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: max-content;
+  max-width: min(560px, calc(100% - 32px));
+  max-height: 40%;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 10px 10px 10px 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.18);
+  color: #0f172a;
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+/* Kept in the page while empty, so that screen readers announce what comes in. */
+.board-message:empty {
+  display: block;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+}
+.board-message.is-error {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #991b1b;
+}
+.board-message button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+.board-empty {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  pointer-events: none;
+  color: #475569;
+  font-size: 14px;
+}
+.board-empty p {
+  margin: 0;
+}
+.board-empty button {
+  pointer-events: auto;
+  padding: 9px 16px;
+  font-size: 13px;
 }
 
 /* KPI */
@@ -452,11 +550,8 @@ body {
   color: #64748b;
   line-height: 1.4;
 }
-.board-kpi-caption.has-warning {
-  color: #92400e;
-}
-.board-kpi-picker {
-  display: none;
+.board-kpi-warning {
+  overflow-wrap: anywhere;
 }
 .board-kpi-chart {
   display: none;
@@ -464,6 +559,8 @@ body {
 
 /* Chart */
 .board-item.board-chart {
+  height: auto;
+  padding: 0;
   border-radius: 12px;
   border: 1px solid #e2e8f0;
   box-shadow: var(--ck-shadow);
@@ -474,6 +571,24 @@ body {
 }
 .board-chart-inner .board-kpi-title {
   margin: 0;
+}
+.board-chart-svg-wrap {
+  width: 100%;
+}
+.board-chart-svg {
+  display: block;
+}
+.board-chart-svg-note {
+  margin: 0;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 15px;
+  color: #64748b;
+}
+.board-chart-svg-error {
+  margin: auto;
+  font-size: 12px;
+  color: #64748b;
 }
 .board-chart-selector {
   display: flex;
@@ -560,6 +675,10 @@ body {
   color: #0f172a;
   white-space: nowrap;
 }
+/* Only there to disable every tool at once. */
+.forge-tools {
+  display: contents;
+}
 .forge-pills {
   display: flex;
   flex-wrap: wrap;
@@ -592,13 +711,36 @@ body {
   cursor: pointer;
   white-space: nowrap;
 }
+.forge-pill:disabled,
+.forge-back-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 .forge-context-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 8px 16px;
   border-bottom: 1px solid #e2e8f0;
   background: #f8fafc;
+}
+.forge-context-bar span {
+  font-size: 12px;
+  color: #475569;
+}
+.forge-context-bar select,
+.forge-context-bar input {
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #fff;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: #0f172a;
+  max-width: 200px;
+}
+.forge-context-bar input {
+  width: 110px;
 }
 .forge-context-bar .ctx-label {
   font-size: 11px;
@@ -712,6 +854,11 @@ body {
   color: #64748b;
   background: #f8fafc;
   border-bottom: 1px solid #e2e8f0;
+}
+.forge-empty {
+  padding: 32px 14px;
+  font-size: 13px;
+  color: #475569;
 }
 .forge-zoom-sheet {
   min-width: 0;

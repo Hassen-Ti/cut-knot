@@ -294,7 +294,7 @@ describe('Engine workspace sync (Board / Golden / KPI)', () => {
     })
   })
 
-  it('keeps an unconnected KPI measure until a Golden is wired', () => {
+  it('drops the number of a KPI that no sheet feeds, and says why', () => {
     const kpi: BoardItem = {
       id: 'k1',
       type: 'kpi',
@@ -309,7 +309,8 @@ describe('Engine workspace sync (Board / Golden / KPI)', () => {
       kpiColumn: 'Km',
     }
     const next = recomputeBoard([kpi], [])
-    assert.equal(next.find((i) => i.id === 'k1')?.measure, '30')
+    assert.equal(next.find((i) => i.id === 'k1')?.measure, '—')
+    assert.match(next.find((i) => i.id === 'k1')?.kpiSkippedWarning ?? '', /Reliez/)
   })
 })
 

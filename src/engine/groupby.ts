@@ -1,11 +1,17 @@
 /** group_by — sum / avg / count by category column (Forge + Board charts). */
 
-import { onceCounter, type JoinFanout } from '../csv/fanout.ts'
-import { parseNumber } from '../csv/numbers.ts'
-import { formatMeasure } from '../csv/kpi.ts'
+import {
+  isOverlapColumn,
+  onceCounter,
+  OVERLAP_NOTE,
+  overlapReason,
+  type JoinFanout,
+} from '../csv/fanout.ts'
+import { numberToCell, parseNumber } from '../csv/numbers.ts'
 import type { EngineTable } from './types.ts'
 
-export type GroupByAgg = 'sum' | 'avg' | 'count'
+export const GROUP_BY_AGGS = ['sum', 'avg', 'count'] as const
+export type GroupByAgg = (typeof GROUP_BY_AGGS)[number]
 
 export type GroupBySpec = {
   categoryColumn: string
@@ -22,7 +28,12 @@ export type GroupByResult = {
   log: string
   /** Numeric totals per group (same order as body rows). */
   values: number[]
+  /** Measure of the whole table, each joined row counted once — not the sum of the groups. */
   total: number
+  /** What the result table must carry for later totals: its groups may share joined rows. */
+  fanout: JoinFanout[]
+  /** Set when nothing could be computed; `cells` is then the untouched input. */
+  error?: string
 }
 
 function measureLabel(agg: GroupByAgg, column: string): string {
@@ -49,36 +60,36 @@ export function executeGroupBy(
   const headers = cells[0] ?? []
   const cIdx = headers.indexOf(spec.categoryColumn)
   const vIdx = headers.indexOf(spec.valueColumn)
-  if (cIdx < 0) {
-    return {
-      cells,
-      beforeRows: before,
-      afterRows: before,
-      skippedCells: 0,
-      skippedByColumn: {},
-      log: `group_by: column ${spec.categoryColumn} not found`,
-      values: [],
-      total: 0,
-    }
+  const fail = (error: string): GroupByResult => ({
+    cells,
+    beforeRows: before,
+    afterRows: before,
+    skippedCells: 0,
+    skippedByColumn: {},
+    log: error,
+    values: [],
+    total: 0,
+    fanout: fanout ?? [],
+    error,
+  })
+  if (!(GROUP_BY_AGGS as readonly string[]).includes(spec.agg)) {
+    return fail(`Calcul « ${spec.agg} » inconnu`)
   }
-  if (vIdx < 0 && spec.agg !== 'count') {
-    return {
-      cells,
-      beforeRows: before,
-      afterRows: before,
-      skippedCells: 0,
-      skippedByColumn: {},
-      log: `group_by: column ${spec.valueColumn} not found`,
-      values: [],
-      total: 0,
-    }
+  if (cIdx < 0) return fail(`Colonne « ${spec.categoryColumn} » introuvable`)
+  if (vIdx < 0 && spec.agg !== 'count') return fail(`Colonne « ${spec.valueColumn} » introuvable`)
+  if (spec.agg !== 'count' && isOverlapColumn(spec.valueColumn, fanout)) {
+    return fail(overlapReason(spec.valueColumn))
   }
 
   const order: string[] = []
   const sums = new Map<string, number>()
   const counts = new Map<string, number>()
-  // Sums count a joined row once overall (totals reconcile); averages, once per group.
+  // A joined row counts once per group; the grand total counts it once overall.
   const once = onceCounter(headers, spec.valueColumn, fanout)
+  const onceOverall = onceCounter(headers, spec.valueColumn, fanout)
+  let totalSum = 0
+  let totalCount = 0
+  let countedInGroups = 0
   let skipped = 0
   let repeated = 0
   const skippedByColumn: Record<string, number> = {}
@@ -102,10 +113,15 @@ export function executeGroupBy(
       }
       continue
     }
-    if (!once(row, spec.agg === 'avg' ? key : '')) {
+    if (onceOverall(row)) {
+      totalSum += n
+      totalCount += 1
+    }
+    if (!once(row, key)) {
       repeated += 1
       continue
     }
+    countedInGroups += 1
     sums.set(key, (sums.get(key) ?? 0) + n)
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
@@ -132,16 +148,19 @@ export function executeGroupBy(
       }
     }
     values.push(value)
-    const display =
-      spec.agg === 'count' ? String(value) : formatMeasure(value, spec.agg === 'avg' ? 'mean' : 'sum')
-    out.push([key, display])
+    // A group without any number has no sum and no average: blank, not 0.
+    out.push([key, spec.agg !== 'count' && count === 0 ? '' : numberToCell(value)])
   }
 
-  const total = values.reduce((a, b) => a + b, 0)
+  let total = before
+  if (spec.agg === 'sum') total = totalSum
+  if (spec.agg === 'avg') total = totalCount > 0 ? totalSum / totalCount : 0
+  const overlap = countedInGroups > totalCount
   const after = out.length - 1
   const skipNote =
     (skipped > 0 ? `, ${skipped} valeurs non numériques ignorées` : '') +
-    (repeated > 0 ? `, ${repeated} valeurs recopiées par la jointure non recomptées` : '')
+    (repeated > 0 ? `, ${repeated} valeurs recopiées par la jointure non recomptées` : '') +
+    (overlap ? `, ${OVERLAP_NOTE}` : '')
   return {
     cells: out,
     beforeRows: before,
@@ -151,5 +170,6 @@ export function executeGroupBy(
     log: `group_by ${spec.agg}(${spec.valueColumn}) by ${spec.categoryColumn}: ${before} → ${after} groupes${skipNote}`,
     values,
     total,
+    fanout: overlap ? [{ key: spec.categoryColumn, columns: [outHeader[1]!], overlap: true }] : [],
   }
 }

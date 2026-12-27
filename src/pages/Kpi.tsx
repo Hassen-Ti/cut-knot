@@ -24,6 +24,7 @@ export default function Kpi() {
                     <th>Titre</th>
                     <th>Agg</th>
                     <th>Mesure</th>
+                    <th>Remarque</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -33,6 +34,7 @@ export default function Kpi() {
                       <td>{kpi.text}</td>
                       <td>{kpi.kpiAgg ? KPI_AGG_LABELS[kpi.kpiAgg] : '—'}</td>
                       <td className="selected">{kpi.measure ?? '—'}</td>
+                      <td>{kpi.kpiSkippedWarning}</td>
                     </tr>
                   ))}
                 </tbody>

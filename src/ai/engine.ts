@@ -1,9 +1,10 @@
 /** Deterministic engine that executes typed AI actions. AI never computes; engine does. */
 
-import { onceCounter, type JoinFanout } from '../csv/fanout.ts'
+import { isFanoutKey, withoutFanoutColumn, type JoinFanout } from '../csv/fanout.ts'
 import { joinFanoutLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
 import { computeKpi, formatMeasure, kpiSkippedWarning, type KpiSpec } from '../csv/kpi.ts'
 import { parseNumber } from '../csv/numbers.ts'
+import { executeGroupBy } from '../engine/groupby.ts'
 import type { AiAction, CompareOperator, CreateKpiAction } from './actions.ts'
 
 export type EngineContext = {
@@ -23,10 +24,20 @@ export type EngineResult = {
   /** Present when create_kpi ran — Board creates the KPI item. */
   kpi?: CreateKpiAction & { measure: string; skippedWarning?: string }
   orphanLog?: string
-  /** Join only: copied columns of the new table, and the matching warning. */
+  /** Set when the action changed which columns are copies; absent = same as before. */
   fanout?: JoinFanout[]
   fanoutLog?: string
+  /** Set when nothing was done; `cells` is then the untouched input. */
+  error?: string
 }
+
+function fail(cells: string[][], error: string): EngineResult {
+  return { cells, affectedRows: 0, log: error, error }
+}
+
+const columnMissing = (column: string) => `Colonne « ${column} » introuvable`
+const keyLocked = (column: string) =>
+  `« ${column} » est la clé de la jointure : modifiez-la dans la source`
 
 /** Numeric when both sides parse as numbers; blank only equals blank (never 0). */
 function matchesCondition(cell: string, operator: CompareOperator, value: string | number): boolean {
@@ -58,6 +69,8 @@ function matchesCondition(cell: string, operator: CompareOperator, value: string
   }
 }
 
+const TEXT_ORDER = new Intl.Collator('fr')
+
 export function executeAction(ctx: EngineContext, action: AiAction): EngineResult {
   const cells = ctx.cells
   if (cells.length === 0) {
@@ -69,9 +82,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
   switch (action.type) {
     case 'clean_column': {
       const idx = headers.indexOf(action.column)
-      if (idx < 0) {
-        return { cells, affectedRows: 0, log: `Column ${action.column} not found` }
-      }
+      if (idx < 0) return fail(cells, columnMissing(action.column))
 
       if (action.operation === 'remove_blanks') {
         const kept = [headers]
@@ -128,9 +139,8 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
 
     case 'drop_column': {
       const idx = headers.indexOf(action.column)
-      if (idx < 0) {
-        return { cells, affectedRows: 0, log: `Column ${action.column} not found` }
-      }
+      if (idx < 0) return fail(cells, columnMissing(action.column))
+      if (isFanoutKey(action.column, ctx.fanout)) return fail(cells, keyLocked(action.column))
       const dropped = cells.map((row) => row.filter((_, i) => i !== idx))
       return {
         cells: dropped,
@@ -142,7 +152,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
     case 'deduplicate': {
       const indices = action.keyColumns.map((col) => headers.indexOf(col))
       if (indices.some((i) => i < 0)) {
-        return { cells, affectedRows: 0, log: 'Some key columns not found' }
+        return fail(cells, 'Colonne clé introuvable')
       }
       const seen = new Set<string>()
       const deduped = [headers]
@@ -166,7 +176,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
     case 'join': {
       const right = ctx.rightCells
       if (!right || right.length === 0) {
-        return { cells, affectedRows: 0, log: 'Join requires a right-side Source' }
+        return fail(cells, 'Join requires a right-side Source')
       }
       const before = Math.max(0, cells.length - 1)
       const joined = leftJoin(cells, right, ctx.fanout)
@@ -187,9 +197,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
 
     case 'filter': {
       const idx = headers.indexOf(action.column)
-      if (idx < 0) {
-        return { cells, affectedRows: 0, log: `Column ${action.column} not found` }
-      }
+      if (idx < 0) return fail(cells, columnMissing(action.column))
       const filtered = [headers]
       let removed = 0
       for (const row of cells.slice(1)) {
@@ -208,20 +216,21 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
 
     case 'sort': {
       const idx = headers.indexOf(action.column)
-      if (idx < 0) {
-        return { cells, affectedRows: 0, log: `Column ${action.column} not found` }
-      }
-      const rows = cells.slice(1).map((row) => row)
-      rows.sort((a, b) => {
-        const aVal = a[idx] ?? ''
-        const bVal = b[idx] ?? ''
-        const aNum = parseNumber(aVal)
-        const bNum = parseNumber(bVal)
-        if (aNum !== null && bNum !== null) {
-          return action.direction === 'asc' ? aNum - bNum : bNum - aNum
-        }
-        return action.direction === 'asc' ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal)
+      if (idx < 0) return fail(cells, columnMissing(action.column))
+      // Each key is read once. Like Excel: numbers, then text, blanks last in both directions.
+      const sign = action.direction === 'asc' ? 1 : -1
+      const keyed = cells.slice(1).map((row) => {
+        const text = row[idx] ?? ''
+        const num = parseNumber(text)
+        const rank = num !== null ? 0 : text.trim() === '' ? 2 : 1
+        return { row, text, num: num ?? 0, rank }
       })
+      keyed.sort((a, b) => {
+        if (a.rank !== b.rank) return a.rank === 2 || b.rank === 2 ? a.rank - b.rank : sign * (a.rank - b.rank)
+        if (a.rank === 2) return 0
+        return sign * (a.rank === 0 ? a.num - b.num : TEXT_ORDER.compare(a.text, b.text))
+      })
+      const rows = keyed.map((k) => k.row)
       return {
         cells: [headers, ...rows],
         affectedRows: rows.length,
@@ -231,45 +240,20 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
 
     case 'sum': {
       const idx = headers.indexOf(action.column)
-      if (idx < 0) {
-        return { cells, affectedRows: 0, log: `Column ${action.column} not found` }
-      }
+      if (idx < 0) return fail(cells, columnMissing(action.column))
 
       if (action.groupBy) {
-        const gIdx = headers.indexOf(action.groupBy)
-        if (gIdx < 0) {
-          return { cells, affectedRows: 0, log: `groupBy column ${action.groupBy} not found` }
-        }
-        const groups = new Map<string, number>()
-        const order: string[] = []
-        const once = onceCounter(headers, action.column, ctx.fanout)
-        let skipped = 0
-        let repeated = 0
-        for (const row of cells.slice(1)) {
-          const key = row[gIdx] ?? ''
-          const n = parseNumber(row[idx] ?? '')
-          if (n === null) {
-            if ((row[idx] ?? '').trim() !== '') skipped++
-            continue
-          }
-          if (!groups.has(key)) {
-            groups.set(key, 0)
-            order.push(key)
-          }
-          if (once(row)) groups.set(key, (groups.get(key) ?? 0) + n)
-          else repeated++
-        }
-        const outHeaders = [action.groupBy, `Somme_${action.column}`]
-        const out: string[][] = [outHeaders]
-        for (const key of order) {
-          out.push([key, formatMeasure(groups.get(key) ?? 0, 'sum')])
-        }
+        const grouped = executeGroupBy(
+          cells,
+          { categoryColumn: action.groupBy, valueColumn: action.column, agg: 'sum' },
+          ctx.fanout,
+        )
+        if (grouped.error) return fail(cells, grouped.error)
         return {
-          cells: out,
-          affectedRows: out.length - 1,
-          log: `SUM ${action.column} by ${action.groupBy}: ${out.length - 1} groups${
-            skipped > 0 ? `, ${skipped} valeurs non numériques ignorées` : ''
-          }${repeated > 0 ? `, ${repeated} valeurs recopiées par la jointure non recomptées` : ''}`,
+          cells: grouped.cells,
+          affectedRows: grouped.afterRows,
+          log: grouped.log,
+          fanout: grouped.fanout,
         }
       }
 
@@ -293,9 +277,8 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
 
     case 'if': {
       const condIdx = headers.indexOf(action.condition.column)
-      if (condIdx < 0) {
-        return { cells, affectedRows: 0, log: `Column ${action.condition.column} not found` }
-      }
+      if (condIdx < 0) return fail(cells, columnMissing(action.condition.column))
+      if (isFanoutKey(action.targetColumn, ctx.fanout)) return fail(cells, keyLocked(action.targetColumn))
       let targetIdx = headers.indexOf(action.targetColumn)
       const outHeaders =
         targetIdx < 0 ? [...headers, action.targetColumn] : headers.map((h) => h)
@@ -320,6 +303,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
       return {
         cells: out,
         affectedRows: changed,
+        fanout: withoutFanoutColumn(ctx.fanout, action.targetColumn),
         log: `IF ${action.condition.column} ${action.condition.operator} ${action.condition.value} → ${action.targetColumn}: ${changed} cells set`,
       }
     }
