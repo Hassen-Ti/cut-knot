@@ -162,6 +162,9 @@ body {
   position: relative;
   flex: 1;
   min-height: 0;
+  /* The canvas takes the height left and scrolls, instead of growing past the window. */
+  display: flex;
+  flex-direction: column;
 }
 .board-floating-tools {
   position: absolute;

@@ -1,6 +1,6 @@
 import type { JoinFanout } from './fanout.ts'
 import { isNumericColumn, numberToCell, parseNumber, Total } from './numbers.ts'
-import { uniqueHeaders } from './parse.ts'
+import { isGeneratedHeader, uniqueHeaders } from './parse.ts'
 
 export type JoinKey = {
   leftKey: string
@@ -28,7 +28,7 @@ export function findJoinKey(leftHeaders: string[], rightHeaders: string[]): Join
   }
   for (const header of leftHeaders) {
     const norm = normalizeHeader(header)
-    const match = norm === '' ? undefined : rightByNorm.get(norm)
+    const match = norm === '' || isGeneratedHeader(header) ? undefined : rightByNorm.get(norm)
     if (match !== undefined) return { leftKey: header, rightKey: match }
   }
 
@@ -55,13 +55,20 @@ export type LeftJoinResult = {
   fanout?: JoinFanout[]
 }
 
-/** Repeated text is written once. Repeated numbers are all kept: 10 and 10 are two amounts. */
-function mergeNonNumeric(values: string[]): string {
+/** « 2A », « REF12 »: a column holding one is made of codes, even where a code looks like a number. */
+const CODE_RE = /\p{L}\d|\d\p{Lu}/u
+
+/**
+ * Repeated text and codes are written once. Repeated numbers are all kept: 10 and 10 are two
+ * amounts.
+ */
+function mergeNonNumeric(values: string[], codes: boolean): string {
   const distinct: string[] = []
   const seen = new Set<string>()
   for (const raw of values) {
     const trimmed = raw.trim()
-    if (seen.has(trimmed) && parseNumber(trimmed) === null) continue
+    if (trimmed === '') continue
+    if (seen.has(trimmed) && (codes || parseNumber(trimmed) === null)) continue
     seen.add(trimmed)
     distinct.push(raw)
   }
@@ -96,6 +103,11 @@ export function aggregateRightByKey(right: string[][], keyIdx: number): {
   if (headers.length === 0) return { rows: right, aggregatedRightRows: 0, ignoredValues: 0 }
 
   const numeric = headers.map((_, index) => index !== keyIdx && isNumericColumn(right, index))
+  const codes = headers.map(
+    (_, index) =>
+      !numeric[index] &&
+      right.slice(1).some((row) => CODE_RE.test(row[index] ?? '') && parseNumber(row[index] ?? '') === null),
+  )
   const groups = new Map<string, string[][]>()
   const order: string[] = []
   for (const row of right.slice(1)) {
@@ -125,7 +137,7 @@ export function aggregateRightByKey(right: string[][], keyIdx: number): {
       headers.map((_, index) => {
         if (index === keyIdx) return group[0]?.[index] ?? key
         const values = group.map((row) => row[index] ?? '')
-        if (!numeric[index]) return mergeNonNumeric(values)
+        if (!numeric[index]) return mergeNonNumeric(values, codes[index]!)
         const merged = mergeNumeric(values)
         ignoredValues += merged.ignored
         return merged.cell

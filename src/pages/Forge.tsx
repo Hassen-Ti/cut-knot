@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { kpiRows } from '../board/compute.ts'
+import { applyCsvToSource, kpiRows } from '../board/compute.ts'
 import { pickCsvFile } from '../board/files.ts'
 import {
   EMPTY_SOURCE_LABEL,
@@ -551,7 +551,7 @@ export default function Forge() {
     // An import is an action too: otherwise undoing the previous one would erase it unseen.
     beginUndoable(`Forge import « ${loaded.name} »: ${Math.max(0, loaded.cells.length - 1)} lignes`)
     const current = getWorkspace().items
-    const item: BoardItem = {
+    const blank: BoardItem = {
       id: allocId('s'),
       type: 'source',
       x: 16,
@@ -560,9 +560,8 @@ export default function Forge() {
       h: dims.h,
       text: loaded.name || EMPTY_SOURCE_LABEL,
       view: 'chip',
-      cells: loaded.cells,
-      filePath: loaded.filePath,
     }
+    const item = applyCsvToSource(blank, loaded)
     applyItems([...current, item])
     setActiveId(item.id)
     setStatusMsg(null)

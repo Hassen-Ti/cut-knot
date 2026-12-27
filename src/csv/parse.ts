@@ -102,16 +102,29 @@ function trimTrailingEmpty(rows: string[][]): string[][] {
   return next
 }
 
+/** Name given to a column without a header. Never the user's own: not a join key. */
+export function isGeneratedHeader(header: string): boolean {
+  return /^\(sans nom \d+\)/.test(header)
+}
+
 /**
  * Columns are found by name: two « Montant » would both read the first one. The next ones
- * become « Montant (2) »… Blank headers stay blank: they cannot be chosen anyway.
+ * become « Montant (2) »… One header may stay blank, the next become « (sans nom 4) »…
  */
 export function uniqueHeaders(headers: string[], taken: string[] = []): string[] {
   const used = new Set(taken)
-  return headers.map((header) => {
-    if (header.trim() === '') return header
-    let name = header
-    for (let n = 2; used.has(name); n += 1) name = `${header} (${n})`
+  let hasBlank = taken.some((header) => header.trim() === '')
+  return headers.map((header, index) => {
+    let wanted = header
+    if (header.trim() === '') {
+      if (!hasBlank) {
+        hasBlank = true
+        return header
+      }
+      wanted = `(sans nom ${taken.length + index + 1})`
+    }
+    let name = wanted
+    for (let n = 2; used.has(name); n += 1) name = `${wanted} (${n})`
     used.add(name)
     return name
   })

@@ -9,7 +9,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { applyCsvToSource, kpiRows } from '../board/compute.ts'
+import { applyCsvToSource, cellsFingerprint, kpiRows } from '../board/compute.ts'
 import {
   droppedCsvFiles,
   loadedCsvFromFile,
@@ -480,10 +480,23 @@ export default function Board() {
 
   const applyCsv = useCallback(
     (id: string, loaded: LoadedCsv) => {
+      const before = itemsRef.current.find((item) => item.id === id)
       patchItem(`Import « ${loaded.name} »`, id, (item) =>
         applyCsvToSource(item, loaded),
       )
-      if (loaded.error) notify(`« ${loaded.name} » : ${loaded.error}`, true)
+      if (loaded.error) {
+        notify(`« ${loaded.name} » : ${loaded.error}`, true)
+        return
+      }
+      // The same file, read again over cells changed by hand.
+      const edited =
+        before?.cells && before.fileKey !== undefined && before.fileKey !== cellsFingerprint(before.cells)
+      if (edited && before.filePath === loaded.filePath) {
+        notify(`Vos modifications sur « ${loaded.name} » ont été remplacées par le fichier (Ctrl+Z pour les retrouver)`)
+        return
+      }
+      // Only what was said about this file: another error may still be waiting.
+      setMessage((m) => (m?.error && m.text.startsWith(`« ${loaded.name} » :`) ? null : m))
     },
     [patchItem, notify],
   )
@@ -1279,7 +1292,8 @@ export default function Board() {
       setConnectorDraft(null)
       pushLog(`Ouvert « ${fileBaseName(opened.path)} »`)
       notify(`Ouvert « ${fileBaseName(opened.path)} »`)
-      await flagChangedFiles()
+      // Not awaited: a slow disk must not hold back « Enregistrer ».
+      void flagChangedFiles()
     })
 
   const exportCsv = () =>

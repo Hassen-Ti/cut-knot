@@ -22,21 +22,20 @@ function attr(tag: string, name: string): string | null {
   return m ? m[1]! : null
 }
 
+/** All the `<t>` of a text: one per run when part of it is bold, coloured… */
+function textRuns(body: string): string {
+  return [...body.matchAll(/<t\b[^>]*\/>|<t\b[^>]*>([\s\S]*?)<\/t>/gi)]
+    .map((run) => decodeXmlEntities(run[1] ?? ''))
+    .join('')
+}
+
 function parseSharedStrings(xml: string): string[] {
   const out: string[] = []
-  // <si>…</si> blocks; prefer <t>…</t> text nodes (including rich text runs).
   // « <si/> » is an empty text: skipping it would shift every following one.
   const siRe = /<si\b[^>]*\/>|<si\b[^>]*>([\s\S]*?)<\/si>/gi
   let m: RegExpExecArray | null
   while ((m = siRe.exec(xml))) {
-    const body = m[1] ?? ''
-    const texts: string[] = []
-    const tRe = /<t\b[^>]*\/>|<t\b[^>]*>([\s\S]*?)<\/t>/gi
-    let tm: RegExpExecArray | null
-    while ((tm = tRe.exec(body))) {
-      texts.push(decodeXmlEntities(tm[1] ?? ''))
-    }
-    out.push(texts.join(''))
+    out.push(textRuns(m[1] ?? ''))
   }
   return out
 }
@@ -93,8 +92,7 @@ function parseSheet(xml: string, shared: string[]): EngineTable {
       }
       let value = ''
       if (t === 'inlineStr') {
-        const tm = cellBody.match(/<t\b[^>]*>([\s\S]*?)<\/t>/i)
-        value = decodeXmlEntities(tm?.[1] ?? '')
+        value = textRuns(cellBody)
       } else if (t === 's') {
         const vm = cellBody.match(/<v\b[^>]*>([\s\S]*?)<\/v>/i)
         const idx = Number(decodeXmlEntities(vm?.[1] ?? '0'))

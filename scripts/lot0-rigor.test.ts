@@ -18,6 +18,7 @@ import {
 import { computeChartSeries, defaultChartColumns } from '../src/engine/charts.ts'
 import { engineDispatch, kpiContributingRows } from '../src/engine/index.ts'
 import { parseXlsxBytes } from '../src/engine/xlsx.ts'
+import { flagChangedFiles } from '../src/workspace/fileWatch.ts'
 import type { ChartKind } from '../src/engine/charts.ts'
 import type { EngineRequest } from '../src/engine/index.ts'
 import {
@@ -30,12 +31,15 @@ import {
   exportProjectJson,
   hasUnsavedWork,
   importProjectJson,
+  dismissNotices,
   liveNotices,
   markProjectSaved,
   markSourceFileChanged,
+  sourceFiles,
   pushWorkspaceLog,
   resetWorkspace,
   undoLast,
+  undoableEntries,
   undoLogEntry,
 } from '../src/workspace/store.ts'
 
@@ -426,7 +430,7 @@ describe('reading numbers and columns', () => {
   })
 
   it('columns with the same name stay apart', () => {
-    assert.deepEqual(parseCsv('ID;V;V;;\nA;1;20;x;y')[0], ['ID', 'V', 'V (2)', '', ''])
+    assert.deepEqual(parseCsv('ID;V;V;;\nA;1;20;x;y')[0], ['ID', 'V', 'V (2)', '', '(sans nom 5)'])
     const cells = parseCsv('V;V\n1;20\n2;30')
     assert.equal(computeKpi(cells, { agg: 'sum', column: 'V (2)' }).value, 50)
     const { cells: out } = leftJoin([['ID', 'Date'], ['A', 'mars']], [['ID', 'Date', 'Date'], ['A', 'avril', 'mai']])
@@ -435,6 +439,33 @@ describe('reading numbers and columns', () => {
 
   it('blank headers are never a join key', () => {
     assert.equal(leftJoin([['', 'A'], ['x', '1']], [['', 'B'], ['x', '2']]).key, null)
+  })
+
+  it('every column without a name can be told apart, and none becomes a join key', () => {
+    const table = [['', 'Client', 'CA', ''], ['0', 'B', '10', '1'], ['1', 'A', '20', '0'], ['2', 'C', '30', '5']]
+    const cells = parseCsv(table.map((r) => r.join(',')).join('\n'))
+    assert.equal(cells[0]![3], '(sans nom 4)')
+    const kept = engineDispatch({
+      op: 'forge',
+      cells,
+      forge: { tool: 'Filter', predicates: [{ column: '(sans nom 4)', contains: '0' }] },
+    })
+    assert.ok(kept.ok && kept.op === 'forge')
+    assert.deepEqual(kept.cells.slice(1).map((r) => r[1]), ['A'])
+    const joined = leftJoin(cells, parseCsv(',Client,Budget,\n0,A,100,x\n1,B,200,y'))
+    assert.equal(joined.key?.leftKey, 'Client')
+    assert.equal(new Set(joined.cells[0]).size, joined.cells[0]!.length)
+    assert.equal(leftJoin([['A', '(sans nom 4)']], [['B', '(sans nom 4)']]).key, null)
+  })
+
+  it('xlsx: a cell written with several styles is read whole', () => {
+    const bytes = zipSync({
+      'xl/worksheets/sheet1.xml': strToU8(
+        '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><r><rPr><b/></rPr><t>Nord</t></r><r><t>-Est</t></r></is></c>' +
+          '<c r="B1" t="inlineStr"><is><r><t/></r><r><t>z</t></r></is></c></row></sheetData></worksheet>',
+      ),
+    })
+    assert.deepEqual(parseXlsxBytes(bytes), [['Nord-Est', 'z']])
   })
 
   it('xlsx: scientific notation, empty shared strings and empty rows', () => {
@@ -501,6 +532,26 @@ describe('totals', () => {
     const sum = leftJoin(left, many)
     assert.equal(sum.cells[1]![1], '9')
     assert.equal(sum.ignoredValues, 1)
+  })
+
+  it('codes repeated on several rows stay one code, amounts stay several amounts', () => {
+    const left = [['Client', 'CA'], ['A', '100'], ['B', '200'], ['C', '50'], ['D', '70']]
+    const right = [['Client', 'Dept'], ['A', '75'], ['A', '75'], ['B', '75'], ['C', '2A'], ['D', '2B']]
+    const { cells } = leftJoin(left, right)
+    const g = engineDispatch({ op: 'group_by', cells, categoryColumn: 'Dept', valueColumn: 'CA', agg: 'sum' })
+    assert.ok(g.ok && g.op === 'group_by')
+    assert.deepEqual(g.cells.slice(1).map((r) => r.slice(0, 2)), [['75', '300'], ['2A', '50'], ['2B', '70']])
+    const units = leftJoin([['ID'], ['A']], [['ID', 'M'], ['A', '10'], ['A', '10'], ['B', '10 kg'], ['C', 'n/a']])
+    assert.equal(units.cells[1]![1], '10 | 10')
+  })
+
+  it('a blank among repeated rows adds nothing', () => {
+    const { cells } = leftJoin(
+      [['ID', 'V'], ['A', '1'], ['B', '2']],
+      [['ID', 'Zone', 'M'], ['A', 'Nord', '10'], ['A', '', ' '], ['B', 'Nord', 'abc']],
+    )
+    assert.deepEqual(cells.slice(1), [['A', '1', 'Nord', '10'], ['B', '2', 'Nord', 'abc']])
+    assert.equal(computeKpi(cells, { agg: 'sum', column: 'M' }).value, 10)
   })
 
   it('blank keys are not duplicates', () => {
@@ -616,6 +667,104 @@ describe('Forge work and files that change', () => {
       undoLast()
       assert.deepEqual(get('g').cells, forged, name)
       assert.deepEqual(texts(), [], name)
+    }
+  })
+
+  it('editing a Golden never hides a change made meanwhile in another Source', () => {
+    setup()
+    applyWorkspaceConnectors([...wires, arrow('s2', 'g')])
+    applyEngineCells('g', get('g').cells!.map((r) => [...r]))
+    applyWorkspaceItems(getWorkspace().items.map((i) => (i.id === 's1' ? { ...i, error: 'Fichier illisible' } : i)))
+    applyEngineCells('s2', [['ID', 'Zone'], ['A', 'Sud']])
+    applyEngineCells('g', get('g').cells!.map((r) => [...r]))
+    assert.equal(get('g').stale, true)
+    reload(file('10'))
+    assert.equal(get('g').cells![1]![2], 'Sud')
+    assert.match(texts().join(), /remplacées \(Ctrl\+Z/)
+  })
+
+  it('a file changed while its Source is off the Board is still marked after Ctrl+Z', () => {
+    setup()
+    const all = getWorkspace().items
+    beginUndoable('Supprimé')
+    applyWorkspaceItems(all.filter((i) => i.id !== 's1'))
+    assert.deepEqual(sourceFiles(), [{ id: 's1', filePath: 'C:/a.csv' }], 'still watched')
+    markSourceFileChanged('s1', 'C:/a.csv')
+    assert.doesNotMatch(texts().join(), /a changé/)
+    undoLast()
+    assert.deepEqual([get('s1').stale, get('g').stale], [true, true])
+    assert.match(texts().join(), /« a.csv » a changé/)
+  })
+
+  it('one save told twice is logged once; a closed notice comes back with the next change', () => {
+    setup()
+    const lines = () => getWorkspace().log.filter((l) => /a changé sur le disque/.test(l.a)).length
+    markSourceFileChanged('s1', 'C:/a.csv')
+    markSourceFileChanged('s1', 'C:/a.csv')
+    assert.deepEqual([lines(), texts().length], [1, 1])
+    dismissNotices()
+    assert.deepEqual(texts(), [])
+    markSourceFileChanged('s1', 'C:/a.csv')
+    assert.equal(texts().length, 1)
+    // Saved and opened again: still outdated, still said.
+    importProjectJson(exportProjectJson())
+    assert.match(texts().join(), /« a.csv » a changé/)
+  })
+
+  it('undoing the Forge edit itself does not say again that it was replaced', () => {
+    for (const jump of [false, true]) {
+      setup()
+      const edit = undoableEntries()[0]!
+      beginUndoable('Import')
+      reload(file('500'))
+      assert.match(texts().join(), /remplacées/)
+      if (jump) undoLogEntry(edit)
+      else {
+        undoLast()
+        undoLast()
+      }
+      assert.equal(get('g').forgeLocked, undefined)
+      assert.deepEqual(texts(), [])
+    }
+  })
+
+  it('opening a project compares its files, and says which it could not read', async () => {
+    const onDisk = new Map<string, string>()
+    const g = globalThis as { window?: unknown }
+    g.window = {
+      cutknot: {
+        readFile: async (path: string) => {
+          const text = onDisk.get(path)
+          if (text === undefined) throw new Error('EBUSY')
+          return text
+        },
+      },
+    }
+    const csv = (cells: string[][]) => cells.map((r) => r.join(';')).join('\n')
+    const open = async (project = exportProjectJson()) => {
+      importProjectJson(project)
+      await flagChangedFiles()
+      return texts().join()
+    }
+    try {
+      setup()
+      onDisk.set('C:/a.csv', csv(file('10')))
+      // A Source edited by hand is not a changed file.
+      applyEngineCells('s1', file('77'))
+      assert.equal(await open(), '')
+      // Projects saved before `fileKey` cannot tell the two apart.
+      const old = JSON.parse(exportProjectJson())
+      for (const item of old.items) delete item.fileKey
+      assert.match(await open(JSON.stringify(old)), /« a.csv » ne correspond plus au tableau enregistré/)
+      setup()
+      onDisk.set('C:/a.csv', csv(file('11')))
+      assert.match(await open(), /« a.csv » a changé/)
+      setup()
+      onDisk.clear()
+      assert.match(await open(), /Impossible de vérifier .* « a.csv »/)
+      assert.equal(get('s1').stale, false)
+    } finally {
+      delete g.window
     }
   })
 

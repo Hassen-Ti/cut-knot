@@ -25,8 +25,8 @@ export type TimelineEntry = {
 
 /** Something that happened to a sheet by itself, told on every screen. */
 export type Notice = {
-  /** 'file': changed on disk. 'forge': Forge work replaced. */
-  kind: 'file' | 'forge'
+  /** 'file': changed on disk. 'forge': Forge work replaced. 'unread': files not checked. */
+  kind: 'file' | 'forge' | 'unread'
   itemId: string
   text: string
 }
@@ -36,7 +36,10 @@ export type WorkspaceState = {
   connectors: Connector[]
   log: TimelineEntry[]
   comments: PinnedComment[]
+  /** 'file' notices are not kept here: they follow the `stale` mark of the Sources. */
   notices: Notice[]
+  /** Changed files whose notice was closed, see `fileId`. */
+  closedFileNotices: string[]
   nextId: number
   /** Body-row indices highlighted via KPI provenance (on linked Golden). */
   provenanceRows: number[]
@@ -52,6 +55,7 @@ type HistorySnapshot = {
   items: BoardItem[]
   connectors: Connector[]
   comments: PinnedComment[]
+  notices: Notice[]
   logId: string
 }
 
@@ -66,6 +70,7 @@ let state: WorkspaceState = {
   log: [...defaultLog],
   comments: [],
   notices: [],
+  closedFileNotices: [],
   nextId: 1,
   provenanceRows: [],
   provenanceKpiId: null,
@@ -121,6 +126,7 @@ function pushHistory(logId: string) {
     items: cloneItems(state.items),
     connectors: structuredClone(state.connectors),
     comments: structuredClone(state.comments),
+    notices: state.notices,
     logId,
   })
   if (history.length > MAX_HISTORY) history.length = MAX_HISTORY
@@ -164,17 +170,48 @@ function addNotice(notice: Notice) {
   pushWorkspaceLog(notice.text)
 }
 
-/** Notices that still hold: undoing the action or reading the file again answers them. */
-export function liveNotices(): Notice[] {
-  return state.notices.filter((notice) => {
-    const item = state.items.find((it) => it.id === notice.itemId)
-    return item !== undefined && (notice.kind === 'file' ? item.stale === true : !item.forgeLocked)
+const fileId = (sourceId: string, filePath: string) => `${sourceId}|${filePath}`
+
+function changedFiles(): { id: string; notice: Notice }[] {
+  return state.items.flatMap((item) => {
+    if (item.type !== 'source' || !item.stale || !item.filePath) return []
+    const name = `« ${fileBaseName(item.filePath)} »`
+    const text =
+      item.fileKey === undefined
+        ? // Older project: the file changed, or the table was edited. No way to tell.
+          `${name} ne correspond plus au tableau enregistré dans le projet`
+        : `${name} a changé sur le disque : les chiffres viennent de l'ancienne version`
+    return [{ id: fileId(item.id, item.filePath), notice: { kind: 'file', itemId: item.id, text } }]
   })
 }
 
+/** Notices that still hold: undoing the action or reading the file again answers them. */
+export function liveNotices(): Notice[] {
+  const files = changedFiles()
+    .filter(({ id }) => !state.closedFileNotices.includes(id))
+    .map(({ notice }) => notice)
+  const others = state.notices.filter(
+    ({ kind, itemId }) =>
+      kind === 'unread' || state.items.some((it) => it.id === itemId && !it.forgeLocked),
+  )
+  return [...files, ...others]
+}
+
 export function dismissNotices() {
-  state = { ...state, notices: [] }
+  state = { ...state, notices: [], closedFileNotices: changedFiles().map(({ id }) => id) }
   emit()
+}
+
+/** Some files could not be compared with the project: one message for all of them. */
+export function noticeUnreadFiles(filePaths: string[]) {
+  const names = [...new Set(filePaths.map(fileBaseName))]
+  const shown = names.slice(0, 3).map((name) => `« ${name} »`).join(', ')
+  const more = names.length > 3 ? ` et ${names.length - 3} de plus` : ''
+  addNotice({
+    kind: 'unread',
+    itemId: '',
+    text: `Impossible de vérifier si le fichier a changé depuis l'enregistrement : ${shown}${more}`,
+  })
 }
 
 /** Goldens whose Forge work was dropped because their Sources changed. */
@@ -239,16 +276,33 @@ export function setWorkspaceItemsRaw(items: BoardItem[]) {
   emit()
 }
 
+/** Files behind the Sources, those that Ctrl+Z can bring back included. */
+export function sourceFiles(): { id: string; filePath: string }[] {
+  const found = new Map<string, { id: string; filePath: string }>()
+  for (const { items } of [state, ...history]) {
+    for (const { type, id, filePath } of items) {
+      if (type === 'source' && filePath) found.set(fileId(id, filePath), { id, filePath })
+    }
+  }
+  return [...found.values()]
+}
+
 /**
- * The file behind a Source changed on disk. The table shown is outdated whatever is undone
- * later, so the undo snapshots of that same file carry the mark too.
+ * The file behind a Source changed on disk. The table read before is outdated whatever is
+ * undone later, so the undo snapshots of that same file carry the mark too.
  */
 export function markSourceFileChanged(sourceId: string, filePath: string) {
   const sameFile = (item: BoardItem) =>
     item.id === sourceId && item.type === 'source' && item.filePath === filePath
-  if (!state.items.some(sameFile)) return
   for (const snap of history) {
     snap.items = snap.items.map((item) => (sameFile(item) ? { ...item, stale: true } : item))
+  }
+  const closedFileNotices = state.closedFileNotices.filter((id) => id !== fileId(sourceId, filePath))
+  state = { ...state, closedFileNotices }
+  const source = state.items.find(sameFile)
+  if (!source || source.stale) {
+    emit()
+    return
   }
   // Not a change made by the user: nothing new to save.
   state = {
@@ -258,11 +312,9 @@ export function markSourceFileChanged(sourceId: string, filePath: string) {
       state.connectors,
     ),
   }
-  addNotice({
-    kind: 'file',
-    itemId: sourceId,
-    text: `« ${fileBaseName(filePath)} » a changé sur le disque : les chiffres viennent de l'ancienne version`,
-  })
+  // Windows often reports one save twice: logged once.
+  const told = changedFiles().find(({ notice }) => notice.itemId === sourceId)
+  if (told) pushWorkspaceLog(told.notice.text)
 }
 
 export function patchWorkspaceItem(id: string, patch: Partial<BoardItem>) {
@@ -292,6 +344,9 @@ export function applyEngineCells(
     return
   }
   if (target.type === 'golden') {
+    // Kept although a Source changed meanwhile: this table is still built from the older one.
+    const outdated =
+      target.forgeLocked && target.forgeLockKey !== goldenForgeLockKey(id, state.items, state.connectors)
     const next = state.items.map((item) =>
       item.id === id
         ? {
@@ -307,7 +362,10 @@ export function applyEngineCells(
     )
     const locked = next.map((item) =>
       item.id === id
-        ? { ...item, forgeLockKey: goldenForgeLockKey(id, next, state.connectors) }
+        ? {
+            ...item,
+            forgeLockKey: outdated ? target.forgeLockKey : goldenForgeLockKey(id, next, state.connectors),
+          }
         : item,
     )
     const computed = recomputeBoard(locked, state.connectors)
@@ -342,6 +400,7 @@ export function undoLogEntry(logId: string): boolean {
     items: computed,
     connectors: structuredClone(snap.connectors),
     comments: structuredClone(snap.comments),
+    notices: state.notices.filter((n) => n.kind === 'unread' || snap.notices.includes(n)),
     log: state.log.map((entry) =>
       entry.id !== undefined && undone.has(entry.id) ? { ...entry, state: 'deleted' } : entry,
     ),
@@ -409,6 +468,7 @@ export function loadProject(project: CutKnotProject, projectPath?: string | null
     log: project.log.length > 0 ? project.log : [...defaultLog],
     comments: project.comments ?? [],
     notices: [],
+    closedFileNotices: [],
     nextId: project.nextId || 1,
     provenanceRows: [],
     provenanceKpiId: null,
@@ -446,6 +506,7 @@ export function resetWorkspace() {
     log: [...defaultLog],
     comments: [],
     notices: [],
+    closedFileNotices: [],
     nextId: 1,
     provenanceRows: [],
     provenanceKpiId: null,
