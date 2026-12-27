@@ -1,4 +1,4 @@
-import { joinAggregateLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
+import { joinAggregateLog, joinFanoutLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
 import { computeKpi, defaultKpiSpec, formatMeasure, kpiSkippedWarning, type KpiSpec } from '../csv/kpi.ts'
 import {
   CHART_KINDS,
@@ -24,16 +24,36 @@ function sourceHasData(source: BoardItem): boolean {
   return Boolean(source.cells && source.cells.length > 0 && !source.error)
 }
 
-/** Cheap fingerprint — never JSON.stringify full 100k+ tables. */
+/** Tables are replaced, never mutated in place, so each one is hashed at most once. */
+const fingerprintCache = new WeakMap<string[][], string>()
+
+/** Hash of every cell (two 32-bit lanes) — no JSON.stringify of full 100k+ tables. */
 function cellsFingerprint(cells: string[][] | undefined): string {
   if (!cells) return '∅'
-  const n = cells.length
-  if (n === 0) return '0'
-  const head = cells[0]?.join('\u0001') ?? ''
-  const mid = cells[Math.floor(n / 2)]?.join('\u0001') ?? ''
-  const tail = cells[n - 1]?.join('\u0001') ?? ''
-  return `${n}¦${head}¦${mid}¦${tail}`
+  const cached = fingerprintCache.get(cells)
+  if (cached !== undefined) return cached
+  let h1 = 0xdeadbeef
+  let h2 = 0x41c6ce57
+  const mix = (code: number) => {
+    h1 = Math.imul(h1 ^ code, 2654435761)
+    h2 = Math.imul(h2 ^ code, 1597334677)
+    h1 ^= h1 >>> 15
+    h2 ^= h2 >>> 13
+  }
+  for (const row of cells) {
+    // Lengths first, so text cannot slide across a cell or row boundary unnoticed.
+    mix(row.length)
+    for (const cell of row) {
+      mix(cell.length)
+      for (let i = 0; i < cell.length; i += 1) mix(cell.charCodeAt(i))
+    }
+  }
+  const key = `${cells.length}-${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
+  fingerprintCache.set(cells, key)
+  return key
 }
+
+const LOCK_KEY_PREFIX = 'v2|'
 
 /** Fingerprint of the Sources that feed a Golden — used to drop stale Forge locks. */
 export function goldenForgeLockKey(
@@ -42,12 +62,30 @@ export function goldenForgeLockKey(
   connectors: Connector[],
 ): string {
   const inbound = inboundSourceArrows(goldenId, items, connectors)
-  return inbound
-    .map(
-      (source) =>
-        `${source.id}:${cellsFingerprint(source.cells)}:${source.error ?? ''}:${source.stale ? 1 : 0}`,
+  const parts = inbound.map(
+    (source) =>
+      `${source.id}:${cellsFingerprint(source.cells)}:${source.error ?? ''}:${source.stale ? 1 : 0}`,
+  )
+  return LOCK_KEY_PREFIX + parts.join('|')
+}
+
+/**
+ * Projects saved before the full-content hash carry an older key format. Re-stamp them
+ * on load: a Golden is only ever saved locked if its key matched its Sources. They also
+ * predate `joinFanout`, so recover it from the same two Sources.
+ */
+export function upgradeForgeLockKeys(items: BoardItem[], connectors: Connector[]): BoardItem[] {
+  return items.map((item) => {
+    if (!item.forgeLocked || item.forgeLockKey?.startsWith(LOCK_KEY_PREFIX) !== false) return item
+    const [left, right, ...others] = inboundSourceArrows(item.id, items, connectors).filter(
+      sourceHasData,
     )
-    .join('|')
+    const joinFanout =
+      left && right && others.length === 0
+        ? leftJoin(left.cells ?? [], right.cells ?? []).fanout
+        : undefined
+    return { ...item, joinFanout, forgeLockKey: goldenForgeLockKey(item.id, items, connectors) }
+  })
 }
 
 function kpiSpecOf(item: BoardItem, cells: string[][] | undefined): KpiSpec | null {
@@ -85,6 +123,7 @@ export function applyCsvToSource(
     ...item,
     text,
     cells: payload.cells,
+    joinFanout: undefined,
     filePath: payload.filePath,
     error: undefined,
     stale: false,
@@ -140,6 +179,8 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         joinStatus: undefined,
         joinNote: undefined,
         orphanWarning: undefined,
+        fanoutWarning: undefined,
+        joinFanout: undefined,
         lostRows: 0,
         forgeLocked: undefined,
         forgeLockKey: undefined,
@@ -157,6 +198,8 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         joinStatus: undefined,
         joinNote: undefined,
         orphanWarning: undefined,
+        fanoutWarning: undefined,
+        joinFanout: source.joinFanout,
         lostRows: 0,
         forgeLocked: undefined,
         forgeLockKey: undefined,
@@ -173,6 +216,8 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
         joinStatus: undefined,
         joinNote: undefined,
         orphanWarning: `Impossible de joindre plus de 2 Sources (${inbound.length} connectées)`,
+        fanoutWarning: undefined,
+        joinFanout: undefined,
         lostRows: 0,
         forgeLocked: undefined,
         forgeLockKey: undefined,
@@ -184,7 +229,11 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
 
     const left = inbound[0]!
     const right = inbound[1]!
-    const { cells, key, aggregatedRightRows, orphanRightRows } = leftJoin(left.cells ?? [], right.cells ?? [])
+    const { cells, key, aggregatedRightRows, orphanRightRows, repeatedLeftRows, fanout } = leftJoin(
+      left.cells ?? [],
+      right.cells ?? [],
+      left.joinFanout,
+    )
     const joinStatus = key ? undefined : ('no-key' as const)
     const label = joinStatus === 'no-key' ? 'no join key' : item.text
     const joinDims = item.view === 'apercu' ? goldenDims('apercu', item.text) : goldenDims('chip', label)
@@ -194,6 +243,8 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       joinStatus,
       joinNote: joinAggregateLog(right.text, aggregatedRightRows),
       orphanWarning: joinOrphanLog(right.text, orphanRightRows),
+      fanoutWarning: joinFanoutLog(right.text, key, repeatedLeftRows),
+      joinFanout: fanout,
       lostRows: orphanRightRows,
       forgeLocked: undefined,
       forgeLockKey: undefined,
@@ -216,7 +267,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     if (!spec) {
       return { ...item, measure: '—', kpiReady: item.kpiReady, kpiSkippedWarning: undefined }
     }
-    const result = computeKpi(cells, spec)
+    const result = computeKpi(cells, spec, golden.joinFanout)
     return {
       ...item,
       measure: formatMeasure(result.value, spec.agg),
@@ -264,7 +315,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       agg: 'sum',
       bins: 5,
     }
-    const chartSeries = computeChartSeries(sheet.cells, spec)
+    const chartSeries = computeChartSeries(sheet.cells, spec, sheet.joinFanout)
     return {
       ...item,
       chartKind: kind,

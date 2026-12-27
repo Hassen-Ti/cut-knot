@@ -232,7 +232,7 @@ describe('Floating-point & KPI stability', () => {
       ],
     )
     const k = computeKpi(t, { agg: 'ratio', numerator: 'A', denominator: 'B' })
-    assert.ok(nearlyEqual(k.value ?? NaN, 14 / 4))
+    assert.ok(nearlyEqual(k.value ?? NaN, 10 / 4))
     assert.ok((k.skippedByColumn?.B ?? 0) >= 1)
   })
 

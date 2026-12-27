@@ -1,5 +1,6 @@
 /** Pure chart series computation — JSON in/out, React SVG stays dumb. */
 
+import { onceCounter, type JoinFanout } from '../csv/fanout.ts'
 import { parseNumber } from '../csv/numbers.ts'
 import type { EngineTable } from './types.ts'
 
@@ -101,6 +102,7 @@ function groupNumeric(
   categoryColumn: string,
   valueColumn: string,
   agg: ChartAgg,
+  fanout?: JoinFanout[],
 ): { labels: string[]; values: number[]; skipped: number; total: number } {
   const headers = headersOf(cells)
   const cIdx = colIndex(headers, categoryColumn)
@@ -110,6 +112,7 @@ function groupNumeric(
   }
   const order: string[] = []
   const buckets = new Map<string, number[]>()
+  const once = onceCounter(headers, valueColumn, fanout)
   let skipped = 0
   for (const row of cells.slice(1)) {
     const key = String(row[cIdx] ?? '')
@@ -128,7 +131,7 @@ function groupNumeric(
     }
     if (agg === 'count') {
       buckets.get(key)!.push(1)
-    } else if (n !== null) {
+    } else if (n !== null && once(row, agg === 'avg' ? key : '')) {
       buckets.get(key)!.push(n)
     }
   }
@@ -144,6 +147,7 @@ function stackedSeries(
   seriesColumn: string,
   valueColumn: string,
   agg: ChartAgg,
+  fanout?: JoinFanout[],
 ): ChartSeriesResult {
   const headers = headersOf(cells)
   const cIdx = colIndex(headers, categoryColumn)
@@ -155,6 +159,7 @@ function stackedSeries(
   const catOrder: string[] = []
   const seriesOrder: string[] = []
   const buckets = new Map<string, Map<string, number[]>>()
+  const once = onceCounter(headers, valueColumn, fanout)
   let skipped = 0
   for (const row of cells.slice(1)) {
     const cat = String(row[cIdx] ?? '')
@@ -173,7 +178,7 @@ function stackedSeries(
       inner.set(ser, [])
       if (!seriesOrder.includes(ser)) seriesOrder.push(ser)
     }
-    inner.get(ser)!.push(n)
+    if (once(row, agg === 'avg' ? `${cat}\0${ser}` : '')) inner.get(ser)!.push(n)
   }
   const series = seriesOrder.map((name) => ({
     name,
@@ -222,6 +227,7 @@ function histogramBins(
   cells: EngineTable,
   valueColumn: string,
   bins: number,
+  fanout?: JoinFanout[],
 ): ChartSeriesResult {
   const headers = headersOf(cells)
   const vIdx = colIndex(headers, valueColumn)
@@ -229,6 +235,7 @@ function histogramBins(
     return { kind: 'histogram', labels: [], values: [], total: 0, skippedCells: 0 }
   }
   const nums: number[] = []
+  const once = onceCounter(headers, valueColumn, fanout)
   let skipped = 0
   for (const row of cells.slice(1)) {
     const n = parseNumber(String(row[vIdx] ?? ''))
@@ -236,7 +243,7 @@ function histogramBins(
       if (String(row[vIdx] ?? '').trim() !== '') skipped += 1
       continue
     }
-    nums.push(n)
+    if (once(row)) nums.push(n)
   }
   if (nums.length === 0) {
     return { kind: 'histogram', labels: [], values: [], total: 0, skippedCells: skipped }
@@ -276,8 +283,9 @@ function donutShares(
   categoryColumn: string,
   valueColumn: string,
   agg: ChartAgg,
+  fanout?: JoinFanout[],
 ): ChartSeriesResult {
-  const grouped = groupNumeric(cells, categoryColumn, valueColumn, agg)
+  const grouped = groupNumeric(cells, categoryColumn, valueColumn, agg, fanout)
   const pairs = grouped.labels.map((label, i) => ({ label, value: grouped.values[i]! }))
   pairs.sort((a, b) => b.value - a.value)
   const top = pairs.slice(0, 5)
@@ -305,6 +313,7 @@ function heatmapGrid(
   colColumn: string,
   valueColumn: string,
   agg: ChartAgg,
+  fanout?: JoinFanout[],
 ): ChartSeriesResult {
   const headers = headersOf(cells)
   const rIdx = colIndex(headers, rowColumn)
@@ -316,6 +325,7 @@ function heatmapGrid(
   const rowOrder: string[] = []
   const colOrder: string[] = []
   const buckets = new Map<string, number[]>()
+  const once = onceCounter(headers, valueColumn, fanout)
   let skipped = 0
   for (const row of cells.slice(1)) {
     const r = String(row[rIdx] ?? '')
@@ -329,7 +339,7 @@ function heatmapGrid(
     if (!colOrder.includes(c)) colOrder.push(c)
     const key = `${r}\0${c}`
     if (!buckets.has(key)) buckets.set(key, [])
-    buckets.get(key)!.push(n)
+    if (once(row, agg === 'avg' ? key : '')) buckets.get(key)!.push(n)
   }
   const heat: ChartHeatCell[] = []
   const values: number[] = []
@@ -358,8 +368,9 @@ function waterfallBridge(
   agg: ChartAgg,
   fromLabel?: string,
   toLabel?: string,
+  fanout?: JoinFanout[],
 ): ChartSeriesResult {
-  const grouped = groupNumeric(cells, categoryColumn, valueColumn, agg)
+  const grouped = groupNumeric(cells, categoryColumn, valueColumn, agg, fanout)
   if (grouped.labels.length === 0) {
     return { kind: 'waterfall', labels: [], values: [], total: 0, skippedCells: grouped.skipped }
   }
@@ -393,7 +404,11 @@ function waterfallBridge(
  * Compute chart series from a table. Never returns NaN values.
  * Totals reconcile with group_by / sum of the underlying measure when applicable.
  */
-export function computeChartSeries(cells: EngineTable, spec: ChartSpec): ChartSeriesResult {
+export function computeChartSeries(
+  cells: EngineTable,
+  spec: ChartSpec,
+  fanout?: JoinFanout[],
+): ChartSeriesResult {
   const agg = spec.agg ?? 'sum'
   const empty = (kind: ChartKind): ChartSeriesResult => ({
     kind,
@@ -409,7 +424,7 @@ export function computeChartSeries(cells: EngineTable, spec: ChartSpec): ChartSe
     case 'line':
     case 'area': {
       if (!spec.categoryColumn || !spec.valueColumn) return empty(spec.kind)
-      const g = groupNumeric(cells, spec.categoryColumn, spec.valueColumn, agg)
+      const g = groupNumeric(cells, spec.categoryColumn, spec.valueColumn, agg, fanout)
       return {
         kind: spec.kind,
         labels: g.labels,
@@ -422,7 +437,7 @@ export function computeChartSeries(cells: EngineTable, spec: ChartSpec): ChartSe
       if (!spec.categoryColumn || !spec.seriesColumn || !spec.valueColumn) {
         return empty('bar_stacked')
       }
-      return stackedSeries(cells, spec.categoryColumn, spec.seriesColumn, spec.valueColumn, agg)
+      return stackedSeries(cells, spec.categoryColumn, spec.seriesColumn, spec.valueColumn, agg, fanout)
     }
     case 'waterfall': {
       if (!spec.categoryColumn || !spec.valueColumn) return empty('waterfall')
@@ -433,6 +448,7 @@ export function computeChartSeries(cells: EngineTable, spec: ChartSpec): ChartSe
         agg,
         spec.fromLabel,
         spec.toLabel,
+        fanout,
       )
     }
     case 'scatter': {
@@ -441,17 +457,17 @@ export function computeChartSeries(cells: EngineTable, spec: ChartSpec): ChartSe
     }
     case 'histogram': {
       if (!spec.valueColumn) return empty('histogram')
-      return histogramBins(cells, spec.valueColumn, spec.bins ?? 5)
+      return histogramBins(cells, spec.valueColumn, spec.bins ?? 5, fanout)
     }
     case 'donut': {
       if (!spec.categoryColumn || !spec.valueColumn) return empty('donut')
-      return donutShares(cells, spec.categoryColumn, spec.valueColumn, agg)
+      return donutShares(cells, spec.categoryColumn, spec.valueColumn, agg, fanout)
     }
     case 'heatmap': {
       if (!spec.categoryColumn || !spec.seriesColumn || !spec.valueColumn) {
         return empty('heatmap')
       }
-      return heatmapGrid(cells, spec.categoryColumn, spec.seriesColumn, spec.valueColumn, agg)
+      return heatmapGrid(cells, spec.categoryColumn, spec.seriesColumn, spec.valueColumn, agg, fanout)
     }
     default: {
       const _exhaustive: never = spec.kind

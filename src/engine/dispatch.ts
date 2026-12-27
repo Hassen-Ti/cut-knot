@@ -1,8 +1,9 @@
 /** Single Engine entry point — plain JSON request/response for Phase 2 swap. */
 
+import { validateAiAction } from '../ai/actions.ts'
 import { executeAction } from '../ai/engine.ts'
 import { bytesFromBinaryString, decodeCsvBytes } from '../csv/encoding.ts'
-import { joinAggregateLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
+import { joinAggregateLog, joinFanoutLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
 import { computeKpi, formatMeasure, kpiSkippedWarning } from '../csv/kpi.ts'
 import { parseCsv } from '../csv/parse.ts'
 import { computeChartSeries } from './charts.ts'
@@ -120,7 +121,7 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
 
     case 'compute_chart': {
       const before = rowCount(request.cells)
-      const chart = computeChartSeries(request.cells, request.spec)
+      const chart = computeChartSeries(request.cells, request.spec, request.fanout)
       return {
         op: 'compute_chart',
         ok: true,
@@ -134,11 +135,15 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
     }
 
     case 'group_by': {
-      const result = executeGroupBy(request.cells, {
-        categoryColumn: request.categoryColumn,
-        valueColumn: request.valueColumn,
-        agg: request.agg,
-      })
+      const result = executeGroupBy(
+        request.cells,
+        {
+          categoryColumn: request.categoryColumn,
+          valueColumn: request.valueColumn,
+          agg: request.agg,
+        },
+        request.fanout,
+      )
       return {
         op: 'group_by',
         ok: true,
@@ -155,7 +160,7 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
 
     case 'left_join': {
       const before = rowCount(request.left)
-      const joined = leftJoin(request.left, request.right)
+      const joined = leftJoin(request.left, request.right, request.leftFanout)
       const name = request.rightSourceName ?? 'right'
       const after = rowCount(joined.cells)
       const aggregateLog = joinAggregateLog(name, joined.aggregatedRightRows)
@@ -167,6 +172,7 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
       if (joined.orphanRightRows > 0) {
         parts.push(`${joined.orphanRightRows} sans correspondance`)
       }
+      const fanoutLog = joinFanoutLog(name, joined.key, joined.repeatedLeftRows)
       return {
         op: 'left_join',
         ok: true,
@@ -180,12 +186,15 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
         log: parts.join(', '),
         aggregateLog,
         orphanLog,
+        repeatedLeftRows: joined.repeatedLeftRows,
+        fanout: joined.fanout,
+        fanoutLog,
       }
     }
 
     case 'compute_kpi': {
       const before = rowCount(request.cells)
-      const result = computeKpi(request.cells, request.spec)
+      const result = computeKpi(request.cells, request.spec, request.fanout)
       const measure = formatMeasure(result.value, request.spec.agg)
       const warn = kpiSkippedWarning(result, request.spec)
       return {
@@ -208,12 +217,15 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
     }
 
     case 'ai_action': {
+      const invalid = validateAiAction(request.action, request.cells[0] ?? [])
+      if (invalid) return fail('ai_action', invalid, request.cells)
       const before = rowCount(request.cells)
       const result = executeAction(
         {
           cells: request.cells,
           rightCells: request.rightCells,
           rightSourceName: request.rightSourceName,
+          fanout: request.fanout,
         },
         request.action,
       )
@@ -228,11 +240,13 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
         log: result.log,
         kpi: result.kpi,
         orphanLog: result.orphanLog,
+        fanout: result.fanout,
+        fanoutLog: result.fanoutLog,
       }
     }
 
     case 'forge':
-      return executeForge(request.cells, request.forge)
+      return executeForge(request.cells, request.forge, request.fanout)
 
     default: {
       const _exhaustive: never = request

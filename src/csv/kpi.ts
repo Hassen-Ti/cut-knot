@@ -1,3 +1,4 @@
+import { onceCounter, type JoinFanout } from './fanout.ts'
 import { numericColumnNames, parseNumber } from './numbers.ts'
 
 export const KPI_AGGS = ['sum', 'mean', 'count', 'ratio'] as const
@@ -32,79 +33,64 @@ export type KpiResult = {
   value: number | null
   skippedCells: number
   skippedByColumn?: Record<string, number>
+  /** Copies made by a join on a repeated key, left out so each right row counts once. */
+  repeatedCells?: number
+  /** Ratio only: rows left out because their denominator is blank. */
+  blankDenominatorRows?: number
 }
 
 /**
- * Ratio = SUM(A)/SUM(B) over rows where A parses (the Coût / km story:
- * rows that have a Montant, no hardcoded names).
+ * Ratio = SUM(A)/SUM(B) over rows where both A and B parse, so numerator and
+ * denominator always cover the same rows. `fanout` marks columns copied by a join.
  */
-export function computeKpi(cells: string[][] | undefined, spec: KpiSpec): KpiResult {
+export function computeKpi(
+  cells: string[][] | undefined,
+  spec: KpiSpec,
+  fanout?: JoinFanout[],
+): KpiResult {
   if (!cells || cells.length < 2 || !cells[0]) return { value: null, skippedCells: 0 }
   const headers = cells[0]
 
   switch (spec.agg) {
-    case 'sum': {
-      const idx = columnIndex(headers, spec.column)
-      if (idx < 0) return { value: null, skippedCells: 0 }
-      let skippedCells = 0
-      const vals: number[] = []
-      for (const row of cells.slice(1)) {
-        const raw = row[idx] ?? ''
-        if (raw.trim() === '') continue
-        const n = parseNumber(raw)
-        if (n !== null) {
-          vals.push(n)
-        } else {
-          skippedCells++
-        }
-      }
-      if (vals.length === 0) return { value: null, skippedCells }
-      return { value: vals.reduce((a, b) => a + b, 0), skippedCells }
-    }
-    case 'mean': {
-      const idx = columnIndex(headers, spec.column)
-      if (idx < 0) return { value: null, skippedCells: 0 }
-      let skippedCells = 0
-      const vals: number[] = []
-      for (const row of cells.slice(1)) {
-        const raw = row[idx] ?? ''
-        if (raw.trim() === '') continue
-        const n = parseNumber(raw)
-        if (n !== null) {
-          vals.push(n)
-        } else {
-          skippedCells++
-        }
-      }
-      if (vals.length === 0) return { value: null, skippedCells }
-      return { value: vals.reduce((a, b) => a + b, 0) / vals.length, skippedCells }
-    }
+    case 'sum':
+    case 'mean':
     case 'count': {
       const idx = columnIndex(headers, spec.column)
       if (idx < 0) return { value: null, skippedCells: 0 }
+      const once = onceCounter(headers, spec.column, fanout)
       let skippedCells = 0
-      const vals: number[] = []
+      let repeatedCells = 0
+      let sum = 0
+      let count = 0
       for (const row of cells.slice(1)) {
         const raw = row[idx] ?? ''
         if (raw.trim() === '') continue
         const n = parseNumber(raw)
-        if (n !== null) {
-          vals.push(n)
-        } else {
+        if (n === null) {
           skippedCells++
+        } else if (once(row)) {
+          sum += n
+          count++
+        } else {
+          repeatedCells++
         }
       }
-      return { value: vals.length, skippedCells }
+      if (spec.agg === 'count') return { value: count, skippedCells, repeatedCells }
+      if (count === 0) return { value: null, skippedCells, repeatedCells }
+      return { value: spec.agg === 'mean' ? sum / count : sum, skippedCells, repeatedCells }
     }
     case 'ratio': {
       const idxA = columnIndex(headers, spec.numerator)
       const idxB = columnIndex(headers, spec.denominator)
       if (idxA < 0 || idxB < 0) return { value: null, skippedCells: 0 }
+      const onceA = onceCounter(headers, spec.numerator, fanout)
+      const onceB = onceCounter(headers, spec.denominator, fanout)
       let sumA = 0
       let sumB = 0
-      let any = false
       let skippedA = 0
       let skippedB = 0
+      let repeatedCells = 0
+      let blankDenominatorRows = 0
       for (const row of cells.slice(1)) {
         const rawA = row[idxA] ?? ''
         if (rawA.trim() === '') continue
@@ -114,20 +100,30 @@ export function computeKpi(cells: string[][] | undefined, spec: KpiSpec): KpiRes
           continue
         }
         const rawB = row[idxB] ?? ''
-        const b = rawB.trim() === '' ? null : parseNumber(rawB)
-        if (b === null && rawB.trim() !== '') {
-          skippedB++
+        if (rawB.trim() === '') {
+          blankDenominatorRows++
+          continue
         }
-        sumA += a
-        if (b !== null) sumB += b
-        any = true
+        const b = parseNumber(rawB)
+        if (b === null) {
+          skippedB++
+          continue
+        }
+        if (onceA(row)) sumA += a
+        else repeatedCells++
+        if (onceB(row)) sumB += b
+        else repeatedCells++
       }
-      const skippedCells = skippedA + skippedB
       const skippedByColumn: Record<string, number> = {}
       if (skippedA > 0 && spec.numerator) skippedByColumn[spec.numerator] = skippedA
       if (skippedB > 0 && spec.denominator) skippedByColumn[spec.denominator] = skippedB
-      if (!any || sumB === 0) return { value: null, skippedCells, skippedByColumn }
-      return { value: sumA / sumB, skippedCells, skippedByColumn }
+      return {
+        value: sumB === 0 ? null : sumA / sumB,
+        skippedCells: skippedA + skippedB,
+        skippedByColumn,
+        repeatedCells,
+        blankDenominatorRows,
+      }
     }
     default: {
       const _exhaustive: never = spec.agg
@@ -164,25 +160,37 @@ export function measureFromGolden(cells: string[][] | undefined, spec: KpiSpec |
   return formatMeasure(computeKpi(cells, spec).value, spec.agg)
 }
 
+/** Everything the measure leaves out, in one line — undefined when nothing was. */
 export function kpiSkippedWarning(
   result: KpiResult,
   spec: KpiSpec | null,
 ): string | undefined {
-  if (result.skippedCells <= 0) return undefined
-  
-  if (result.skippedByColumn && Object.keys(result.skippedByColumn).length > 0) {
-    const parts: string[] = []
-    for (const [col, count] of Object.entries(result.skippedByColumn)) {
-      const noun = count === 1 ? 'valeur non numérique ignorée' : 'valeurs non numériques ignorées'
-      parts.push(`${count} ${noun} (${col})`)
-    }
-    return parts.join(', ')
+  const parts: string[] = []
+  const skipped = (count: number, column: string | undefined) => {
+    const noun = count === 1 ? 'valeur non numérique ignorée' : 'valeurs non numériques ignorées'
+    parts.push(`${count} ${noun}${column ? ` (${column})` : ''}`)
   }
-  
-  const noun = result.skippedCells === 1 ? 'valeur non numérique ignorée' : 'valeurs non numériques ignorées'
-  const columnName = spec?.agg === 'ratio' ? spec.numerator : spec?.column
-  const col = columnName ? ` (${columnName})` : ''
-  return `${result.skippedCells} ${noun}${col}`
+  if (result.skippedByColumn && Object.keys(result.skippedByColumn).length > 0) {
+    for (const [col, count] of Object.entries(result.skippedByColumn)) skipped(count, col)
+  } else if (result.skippedCells > 0) {
+    skipped(result.skippedCells, spec?.agg === 'ratio' ? spec.numerator : spec?.column)
+  }
+
+  const blank = result.blankDenominatorRows ?? 0
+  if (blank > 0) {
+    const noun = blank === 1 ? 'ligne' : 'lignes'
+    const verb = blank === 1 ? 'exclue' : 'exclues'
+    parts.push(`${blank} ${noun} sans ${spec?.denominator ?? 'dénominateur'} ${verb} du ratio`)
+  }
+  const repeated = result.repeatedCells ?? 0
+  if (repeated > 0) {
+    parts.push(
+      repeated === 1
+        ? '1 valeur recopiée par la jointure non recomptée'
+        : `${repeated} valeurs recopiées par la jointure non recomptées`,
+    )
+  }
+  return parts.length > 0 ? parts.join(', ') : undefined
 }
 
 export function isKpiAgg(value: string): value is KpiAgg {

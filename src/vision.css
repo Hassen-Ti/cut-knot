@@ -452,6 +452,9 @@ body {
   color: #64748b;
   line-height: 1.4;
 }
+.board-kpi-caption.has-warning {
+  color: #92400e;
+}
 .board-kpi-picker {
   display: none;
 }
