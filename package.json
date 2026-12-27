@@ -29,6 +29,7 @@
   "dependencies": {
     "@duckdb/node-api": "2.0.1-r.2",
     "fflate": "^0.8.2",
+    "koffi": "3.5.1",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-resizable-panels": "^4.14.2",
@@ -62,10 +63,13 @@
       "dist-electron/**/*.cjs",
       "!**/node_modules/**",
       "node_modules/@duckdb/node-bindings/**",
-      "node_modules/@duckdb/node-bindings-win32-x64/**"
+      "node_modules/@duckdb/node-bindings-win32-x64/**",
+      "node_modules/koffi/**",
+      "node_modules/@koromix/koffi-win32-x64/**"
     ],
     "asarUnpack": [
-      "node_modules/@duckdb/node-bindings-win32-x64/**"
+      "node_modules/@duckdb/node-bindings-win32-x64/**",
+      "node_modules/@koromix/koffi-win32-x64/**"
     ],
     "extraMetadata": {
       "main": "dist-electron/main.cjs"

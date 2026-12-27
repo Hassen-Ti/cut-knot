@@ -5,8 +5,8 @@ const shared = {
   platform: 'node',
   target: 'node22',
   format: 'cjs',
-  // The DuckDB binary cannot be bundled: it is read from node_modules, unpacked next to the app.
-  external: ['electron', '@duckdb/node-bindings'],
+  // Binaries cannot be bundled: they are read from node_modules, unpacked next to the app.
+  external: ['electron', '@duckdb/node-bindings', 'koffi'],
   sourcemap: true,
   logLevel: 'info',
 }

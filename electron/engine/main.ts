@@ -20,6 +20,32 @@ export type EngineReply = { id: number; ms: number; peakMb: number } & (
   | { ok: false; error: string }
 )
 
+/**
+ * Windows slows a process down (4 to 5 times here) as soon as the app is minimized or behind another
+ * window. The user must be able to do something else during an import: ask for full speed.
+ */
+function keepFullSpeed() {
+  if (process.platform !== 'win32') return
+  try {
+    // Loaded here and not at the top: the engine must start even if this binary is missing or blocked.
+    const koffi = require('koffi') as typeof import('koffi')
+    const setProcessInformation = koffi
+      .load('kernel32.dll')
+      .func('__stdcall', 'SetProcessInformation', 'bool', ['intptr_t', 'int', 'void *', 'uint32'])
+    const thisProcess = -1
+    const processPowerThrottling = 4
+    // Version 1, execution speed under our control, throttling off.
+    const state = new Uint32Array([1, 1, 0])
+    if (!setProcessInformation(thisProcess, processPowerThrottling, state, state.byteLength)) {
+      console.warn('Windows refused full speed for the engine')
+    }
+  } catch (error) {
+    // Slower in the background, never wrong.
+    console.warn('Full speed not available for the engine', error)
+  }
+}
+keepFullSpeed()
+
 let instance: DuckDBInstance | null = null
 let connection: DuckDBConnection | null = null
 

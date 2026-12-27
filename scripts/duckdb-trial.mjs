@@ -56,11 +56,19 @@ function writeCsv(name, header, count, line) {
   fs.closeSync(out)
 }
 
-const expected = { left: 0, right: 0, zones: new Map(), rightByZone: new Map(), joined: 0 }
+/** Labels as people type them: about 100 characters, hardly ever the same. */
+const WORDS = 'livraison domicile rendez-vous étage colis fragile retour client dépôt palette tournée matin après-midi signature absent relivraison Lyon Marseille Villeurbanne express standard'.split(' ')
+const label = (r) => Array.from({ length: 13 }, () => WORDS[Math.floor(r() * WORDS.length)]).join(' ')
+/** A key left blank by many people: on one sale in ten and on 400 costs, 200 million pairs. */
+const FREQUENT = 'INCONNU'
+const FREQUENT_COSTS = 400
+/** Quotes first appear far into the file, where a guess made on its first lines has missed them. */
+const QUOTES_FROM = 25_000
+
+const expected = { left: 0, right: 0, zones: new Map(), rightByZone: new Map(), joined: 0, twoLines: 0 }
 {
   const r = random(1)
-  const matches = new Uint8Array(RIGHT_KEYS * 2)
-  const rightCents = []
+  const matches = new Uint8Array(RIGHT_KEYS)
   const rr = random(2)
   // About one key in five is there twice.
   const rightRows = []
@@ -68,27 +76,37 @@ const expected = { left: 0, right: 0, zones: new Map(), rightByZone: new Map(), 
     for (let copy = rr() < 0.2 ? 2 : 1; copy > 0; copy -= 1) {
       const cents = Math.floor(rr() * 5_000_00)
       rightRows.push([k, cents])
-      rightCents.push(cents)
       matches[k] += 1
     }
   }
+  // The last key is the frequent one.
+  for (let i = 0; i < FREQUENT_COSTS; i += 1) rightRows.push([RIGHT_KEYS, Math.floor(rr() * 5_000_00)])
+  const name = (key) => (key === RIGHT_KEYS ? FREQUENT : `T${key}`)
   writeCsv('couts.csv', 'Tournee;Cout;Fournisseur', rightRows.length, (i) =>
-    [`T${rightRows[i][0]}`, euros(rightRows[i][1]), `Société n° ${i % 900}`].join(';'),
+    [name(rightRows[i][0]), euros(rightRows[i][1]), `Société n° ${i % 900}`].join(';'),
   )
   /** For each key, one bit per zone that asked for it. */
-  const used = new Uint8Array(RIGHT_KEYS)
+  const used = new Uint8Array(RIGHT_KEYS + 1)
   writeCsv('ventes.csv', 'Id;Date;Tournee;Zone;Km;Montant;Quantite;Libelle', ROWS, (i) => {
-    const key = Math.floor(r() * RIGHT_KEYS * 1.1) // one row in eleven finds nothing
+    const missing = RIGHT_KEYS + 1 + i
+    const draw = r()
+    // One sale in ten has the frequent key, one in ten finds nothing.
+    const key = draw < 0.1 ? RIGHT_KEYS : draw < 0.2 ? missing : Math.floor(r() * RIGHT_KEYS)
     const z = Math.floor(r() * ZONES.length)
     const zone = ZONES[z]
     const cents = Math.floor(r() * 2_000_00)
     expected.left += cents
     expected.zones.set(zone, (expected.zones.get(zone) ?? 0) + cents)
-    expected.joined += key < RIGHT_KEYS ? matches[key] : 1
-    if (key < RIGHT_KEYS) used[key] |= 1 << z
+    expected.joined += key < RIGHT_KEYS ? matches[key] : key === RIGHT_KEYS ? FREQUENT_COSTS : 1
+    if (key <= RIGHT_KEYS) used[key] |= 1 << z
     const day = Math.floor(r() * 365)
     const date = `${two(1 + (day % 28))}/${two(1 + (day % 12))}/${2020 + (day % 6)}`
-    return [i, date, `T${key}`, zone, String((r() * 900).toFixed(1)).replace('.', ','), euros(cents), Math.floor(r() * 50), `Livraison à domicile ${i % 5000}`].join(';')
+    const quoted = i > QUOTES_FROM && i % 4 === 0
+    const q = (text) => (quoted ? `"${text}"` : text)
+    const twoLines = quoted && i % 100 === 0
+    if (twoLines) expected.twoLines += 1
+    const text = twoLines ? `${label(r)} ; ""urgent""\r\nà rappeler` : label(r)
+    return [i, date, q(name(key)), zone, String((r() * 900).toFixed(1)).replace('.', ','), q(euros(cents)), Math.floor(r() * 50), q(text)].join(';')
   })
   rightRows.forEach(([k, cents]) => {
     if (used[k]) expected.right += cents
@@ -140,13 +158,15 @@ async function step(name, limitMs, work) {
   const start = performance.now()
   let note = ''
   let ok = true
+  let ms = null
   try {
     note = (await work()) ?? ''
+    if (typeof note === 'object') ({ ms, note } = note)
   } catch (error) {
     ok = false
     note = error instanceof Error ? error.message : String(error)
   }
-  const ms = Math.round(performance.now() - start)
+  ms ??= Math.round(performance.now() - start)
   results.push({ name, ms, limitMs, ok: ok && ms <= limitMs, note })
   console.log(`${ok && ms <= limitMs ? 'ok  ' : 'FAIL'} ${name}: ${ms} ms (limit ${limitMs}) ${note}`)
 }
@@ -165,22 +185,35 @@ const load = (table, csv, numbers, dates) => `CREATE OR REPLACE TABLE ${table} A
     ...numbers.map((c) => `${number(c)} AS ${c}_n`),
     ...dates.map((c) => `CAST(try_strptime(${c}, '%d/%m/%Y') AS DATE) AS ${c}_d`),
   ].join(', ')}
-  FROM read_csv('${csv}', all_varchar = true, delim = ';', header = true)`
+  FROM read_csv('${csv}', all_varchar = true, delim = ';', header = true, quote = '"', escape = '"')`
 const importLeft = async () => {
   const copy = await ask({ op: 'toUtf8', from: file('ventes.csv'), to: file('ventes.utf8') })
   if (!copy.ok) throw new Error(copy.error)
   await run(load('ventes', file('ventes.utf8'), ['Km', 'Montant', 'Quantite'], ['Date']))
 }
-// To calculate, a joined table only needs the numbers of the rows it is made of. To be scrolled, a
-// table is written whole in its order: a window is then read in a few ms instead of 70 to 250.
+// One line per key of the right file, then one line per sale. Writing every pair of rows instead makes
+// 200 million of them here for a single frequent key: they are counted, never needed for a total.
+const KEYS = `CREATE OR REPLACE TABLE cles AS
+  SELECT Tournee, count(*) AS n, sum(Cout_n) AS Cout_n, any_value(Fournisseur) AS Fournisseur
+  FROM couts GROUP BY Tournee`
 const JOIN = `CREATE OR REPLACE TABLE golden AS
-  SELECT v.rowid AS v_row, c.rowid AS c_row
-  FROM ventes v LEFT JOIN couts c ON v.Tournee = c.Tournee ORDER BY v_row, c_row`
-const SORT = `CREATE OR REPLACE TABLE sorted AS
-  SELECT rowid AS v_row, * FROM ventes ORDER BY Montant_n DESC, v_row`
-/** A row copied by the join counts once. Cents, to compare exactly. */
-const once = (table, value, id) =>
-  `SELECT CAST(sum(round(${value} * 100)) AS BIGINT) FROM ${table} WHERE rowid IN (SELECT ${id} FROM golden)`
+  SELECT v.rowid AS v_row, k.rowid AS k_row
+  FROM ventes v LEFT JOIN cles k ON v.Tournee = k.Tournee ORDER BY v_row`
+const PAIRS = `CREATE OR REPLACE TABLE pairs AS
+  SELECT v.rowid AS v_row, c.rowid AS c_row FROM ventes v LEFT JOIN couts c ON v.Tournee = c.Tournee`
+/** Only the row numbers are sorted: ten times faster than writing the whole table in its new order. */
+const sort = (by) => `CREATE OR REPLACE TABLE sorted AS
+  SELECT g.v_row, g.k_row
+  FROM golden g JOIN ventes v ON v.rowid = g.v_row LEFT JOIN cles k ON k.rowid = g.k_row
+  ORDER BY ${by}, g.v_row`
+const readWindow = (table, from) =>
+  run(`SELECT v.Id, v.Date, v.Tournee, v.Zone, v.Km, v.Montant, v.Quantite, v.Libelle, k.Cout_n, k.Fournisseur
+    FROM (SELECT rowid AS place, v_row, k_row FROM ${table} WHERE rowid BETWEEN ${from} AND ${from + 199}) g
+    JOIN ventes v ON v.rowid = g.v_row LEFT JOIN cles k ON k.rowid = g.k_row ORDER BY g.place`)
+/** Whole cents, to compare exactly. Each row of a file counts once, however often it is matched. */
+const cents = (column) => `CAST(sum(round(${column} * 100)) AS BIGINT)`
+const leftTotal = `SELECT ${cents('Montant_n')} FROM ventes`
+const rightTotal = `SELECT ${cents('Cout_n')} FROM couts WHERE Tournee IN (SELECT Tournee FROM ventes)`
 
 for (const f of ['engine.duckdb', 'engine.duckdb.wal', 'projet.cutknot']) fs.rmSync(file(f), { force: true })
 await step('open the engine', 3000, async () => {
@@ -189,54 +222,106 @@ await step('open the engine', 3000, async () => {
   const [[version]] = await run('SELECT version()')
   return `DuckDB ${version}`
 })
-await step('import CSV, numbers and dates read', 15000, async () => {
+const importAndCheck = async () => {
   await importLeft()
-  const [[rows, cents, dates, zones]] = await run(
-    `SELECT count(*), CAST(sum(round(Montant_n * 100)) AS BIGINT), count(Date_d), count(DISTINCT Zone) FROM ventes`,
+  const [[rows, total, dates, zones, late]] = await run(
+    `SELECT count(*), ${cents('Montant_n')}, count(Date_d), count(DISTINCT Zone),
+       count(*) FILTER (WHERE Libelle LIKE '% ; "urgent"' || chr(13) || chr(10) || 'à rappeler') FROM ventes`,
   )
   same('rows', rows, ROWS)
-  same('total', cents, expected.left)
+  same('total', total, expected.left)
   same('dates', dates, ROWS)
+  same('zones', zones, ZONES.length)
+  same('labels on two lines', late, expected.twoLines)
   const [[moved]] = await run('SELECT count(*) FROM ventes WHERE CAST(Id AS BIGINT) <> rowid')
   same('rows out of order', moved, 0)
-  same('zones', zones, ZONES.length)
-})
+}
+const joinAndCheck = async () => {
+  await run(KEYS)
+  await run(JOIN)
+  const [[left]] = await run(leftTotal)
+  // Costs are read through the joined table: a sale matched to the wrong cost must show.
+  const [[right]] = await run(`SELECT ${cents('Cout_n')} FROM cles WHERE rowid IN (SELECT k_row FROM golden)`)
+  const chart = await run(`SELECT Zone, ${cents('Montant_n')} FROM ventes GROUP BY Zone`)
+  // Column of one file by a column of the other: once per group.
+  const mixed = await run(
+    `SELECT Zone, ${cents('Cout_n')}
+     FROM (SELECT DISTINCT v.Zone, g.k_row FROM golden g JOIN ventes v ON v.rowid = g.v_row) d
+     JOIN cles k ON k.rowid = d.k_row GROUP BY Zone`,
+  )
+  const [[pairs]] = await run('SELECT sum(coalesce(k.n, 1)) FROM golden g LEFT JOIN cles k ON k.rowid = g.k_row')
+  same('pairs', pairs, expected.joined)
+  same('left total', left, expected.left)
+  same('right total', right, expected.right)
+  same('chart groups', chart.length + mixed.length, 2 * ZONES.length)
+  for (const [zone, total] of chart) same(zone, total, expected.zones.get(zone))
+  for (const [zone, total] of mixed) same(`costs, ${zone}`, total, expected.rightByZone.get(zone))
+  return `${ROWS} rows, ${pairs} pairs`
+}
+/** Not timed: every sale is there once, with its own key. */
+const checkJoin = async () => {
+  const [[wrong]] = await run(
+    `SELECT count(*) FROM ventes v LEFT JOIN golden g ON g.v_row = v.rowid LEFT JOIN cles k ON k.rowid = g.k_row
+     WHERE g.v_row IS NULL OR (g.k_row IS NOT NULL AND k.Tournee IS DISTINCT FROM v.Tournee)`,
+  )
+  same('wrong matches', wrong, 0)
+}
+/** Not timed: no row lost, and the whole table in order, blanks last. */
+const checkSort = async (column, direction) => {
+  const [[rows, sales, breaks]] = await run(
+    `SELECT count(*), count(DISTINCT v_row), count(*) FILTER (WHERE place > 0 AND (
+         (before IS NULL AND x IS NOT NULL) OR before ${direction} x
+         OR (before IS NOT DISTINCT FROM x AND row_before > v_row)))
+     FROM (SELECT s.rowid AS place, s.v_row, ${column} AS x, lag(${column}) OVER w AS before, lag(s.v_row) OVER w AS row_before
+       FROM sorted s JOIN ventes v ON v.rowid = s.v_row LEFT JOIN cles k ON k.rowid = s.k_row
+       WINDOW w AS (ORDER BY s.rowid))`,
+  )
+  same('sorted rows', rows, ROWS)
+  same('sales in the sorted table', sales, ROWS)
+  same('rows out of order', breaks, 0)
+}
+/** The middle one of seven windows, spread over the table. */
+const windows = (name, table, check) =>
+  step(name, 100, async () => {
+    const times = []
+    for (let i = 1; i <= 7; i += 1) {
+      const start = performance.now()
+      const rows = await readWindow(table, Math.floor((ROWS * i) / 9))
+      times.push(Math.round(performance.now() - start))
+      same('window', rows.length, 200)
+      if (rows.some((row, j) => j > 0 && !check(rows[j - 1], row))) throw new Error('not in order')
+    }
+    times.sort((a, b) => a - b)
+    return { ms: times[3], note: `slowest of 7: ${times[6]} ms` }
+  })
+const byCost = sort('k.Cout_n DESC NULLS LAST')
+
+await step('import CSV, numbers and dates read', 15000, importAndCheck)
 {
   await ask({ op: 'toUtf8', from: file('couts.csv'), to: file('couts.utf8') })
   await run(load('couts', file('couts.utf8'), ['Cout'], []))
 }
-await step('join + KPI + chart, each source row counted once', 2000, async () => {
-  await run(JOIN)
-  const [[left]] = await run(once('ventes', 'Montant_n', 'v_row'))
-  const [[right]] = await run(once('couts', 'Cout_n', 'c_row'))
-  const chart = await run(
-    `SELECT Zone, CAST(sum(round(Montant_n * 100)) AS BIGINT) FROM ventes
-     WHERE rowid IN (SELECT v_row FROM golden) GROUP BY Zone`,
+await step('join + KPI + chart, each source row counted once', 2000, joinAndCheck)
+await checkJoin()
+await windows('next window of 200 joined rows', 'golden', (a, b) => Number(a[0]) + 1 === Number(b[0]))
+await step('sort the joined table by a number', 5000, () => run(byCost).then(() => ''))
+await checkSort('k.Cout_n', '<')
+await windows('next window of 200 sorted rows', 'sorted', (a, b) => (a[8] ?? -1) >= (b[8] ?? -1))
+await step('sort the joined table by a long text', 5000, () => run(sort('v.Libelle')).then(() => ''))
+await checkSort('v.Libelle', '>')
+
+// Windows slows down an app that is not in front, unless the engine asks it not to.
+const place = (how) =>
+  app.evaluate(({ BrowserWindow }, how) => BrowserWindow.getAllWindows()[0][how](), how).then(
+    () => new Promise((resolve) => setTimeout(resolve, 1500)),
   )
-  // Column of one file by a column of the other: once per group.
-  const mixed = await run(
-    `SELECT Zone, CAST(sum(round(Cout_n * 100)) AS BIGINT)
-     FROM (SELECT DISTINCT v.Zone, g.c_row FROM golden g JOIN ventes v ON v.rowid = g.v_row) k
-     JOIN couts c ON c.rowid = k.c_row GROUP BY Zone`,
-  )
-  const [[rows]] = await run('SELECT count(*) FROM golden')
-  same('joined rows', rows, expected.joined)
-  same('left total', left, expected.left)
-  same('right total', right, expected.right)
-  same('chart groups', chart.length + mixed.length, 2 * ZONES.length)
-  for (const [zone, cents] of chart) same(zone, cents, expected.zones.get(zone))
-  for (const [zone, cents] of mixed) same(`costs, ${zone}`, cents, expected.rightByZone.get(zone))
-  return `${rows} rows`
-})
-await step('sort', 5000, () => run(SORT))
-await step('next window of 200 sorted rows', 100, async () => {
-  const from = Math.floor(ROWS * 0.7)
-  const rows = await run(
-    `SELECT Montant_n, * FROM sorted WHERE rowid BETWEEN ${from} AND ${from + 199} ORDER BY rowid`,
-  )
-  same('window', rows.length, 200)
-  if (rows.some((row, i) => i > 0 && row[0] > rows[i - 1][0])) throw new Error('not sorted')
-})
+await place('minimize')
+await step('minimized: import', 15000, importAndCheck)
+await step('minimized: join + KPI + chart', 2000, joinAndCheck)
+await step('minimized: sort', 5000, () => run(byCost).then(() => ''))
+await checkSort('k.Cout_n', '<')
+await place('restore')
+
 const stopped = (name, afterMs, work) =>
   step(`stop ${name}`, 2000 + afterMs, async () => {
     const running = work()
@@ -253,8 +338,8 @@ const stopped = (name, afterMs, work) =>
     return `stopped in ${ms} ms, data intact`
   })
 await stopped('an import', 500, () => run(load('ventes', file('ventes.utf8'), ['Km', 'Montant', 'Quantite'], ['Date'])))
-await stopped('a join', 200, () => run(JOIN))
-await stopped('a sort', 100, () => run(SORT))
+await stopped('a join that writes every pair', 3000, () => run(PAIRS))
+await stopped('a sort', 500, () => run(sort('v.Libelle')))
 await stopped('a file copy', 200, importLeft)
 await step('save the project', 15000, async () => {
   await run(`ATTACH '${file('projet.cutknot')}' AS projet`)
@@ -269,9 +354,8 @@ await step('open it again, same totals', 15000, async () => {
   await run('CREATE OR REPLACE TABLE ventes AS FROM projet.ventes')
   await run('CREATE OR REPLACE TABLE couts AS FROM projet.couts')
   await run('DETACH projet')
-  await run(JOIN)
-  const [[left]] = await run(once('ventes', 'Montant_n', 'v_row'))
-  const [[right]] = await run(once('couts', 'Cout_n', 'c_row'))
+  const [[left]] = await run(leftTotal)
+  const [[right]] = await run(rightTotal)
   const [[moved]] = await run('SELECT count(*) FROM ventes WHERE CAST(Id AS BIGINT) <> rowid')
   same('rows out of order', moved, 0)
   same('left total', left, expected.left)

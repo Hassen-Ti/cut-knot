@@ -52,4 +52,4 @@ Windows desktop (unsigned portable zip — no installer, no code signing, no aut
 npm run dist:win
 ```
 
-The zip lands in `release/`. `npm run trial:duckdb` then measures DuckDB inside that app with 5 million rows (about 2 GB of temporary files).
+The zip lands in `release/`. `npm run trial:duckdb` then measures DuckDB inside that app with 5 million rows (about 3 GB of temporary files).
