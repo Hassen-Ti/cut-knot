@@ -1,5 +1,5 @@
-import type { JoinFanout } from './fanout.ts'
-import { isNumericColumn, numberToCell, parseNumber, Total } from './numbers.ts'
+import { isOverlapColumn, onceCounter, type JoinFanout } from './fanout.ts'
+import { isNumericColumn, mergedToCell, parseNumber, Total } from './numbers.ts'
 import { isGeneratedHeader, uniqueHeaders } from './parse.ts'
 
 export type JoinKey = {
@@ -90,6 +90,7 @@ function mergeNonNumeric(values: string[], codes: boolean): { cell: string; merg
 function mergeNumeric(values: string[]): { cell: string; ignored: number } {
   const total = new Total()
   let found = 0
+  let rates = 0
   let ignored = 0
   for (const raw of values) {
     if (raw.trim() === '') continue
@@ -100,12 +101,31 @@ function mergeNumeric(values: string[]): { cell: string; ignored: number } {
     }
     total.add(n)
     found += 1
+    if (raw.includes('%')) rates += 1
   }
-  return { cell: found === 0 ? '' : numberToCell(total.value), ignored }
+  return { cell: found === 0 ? '' : mergedToCell(total.value, found, rates), ignored }
 }
 
-/** One right row per join key. Numeric extras SUM; other extras stay or join with ` | `. */
-export function aggregateRightByKey(right: string[][], keyIdx: number): {
+/** True when a value copied for one `copyKey` ends up under several join keys. */
+function isShared(right: string[][], keyIdx: number, copyKey: string): boolean {
+  const copyIdx = right[0]!.indexOf(copyKey)
+  const joinedTo = new Map<string, string>()
+  for (const row of right.slice(1)) {
+    const copy = (row[copyIdx] ?? '').trim()
+    const key = joinKeyValue(row[keyIdx] ?? '')
+    if (copy === '' || key === '') continue
+    if ((joinedTo.get(copy) ?? key) !== key) return true
+    joinedTo.set(copy, key)
+  }
+  return false
+}
+
+/**
+ * One right row per join key. Numeric extras SUM; other extras stay or join with ` | `. A value
+ * the right table already holds as copies (`fanout`) is added once; one that cannot be added is
+ * left blank.
+ */
+export function aggregateRightByKey(right: string[][], keyIdx: number, fanout?: JoinFanout[]): {
   rows: string[][]
   aggregatedRightRows: number
   ignoredValues: number
@@ -120,6 +140,7 @@ export function aggregateRightByKey(right: string[][], keyIdx: number): {
       !numeric[index] &&
       right.slice(1).some((row) => CODE_RE.test(row[index] ?? '') && parseNumber(row[index] ?? '') === null),
   )
+  const once = headers.map((h) => onceCounter(headers, h, fanout))
   const groups = new Map<string, string[][]>()
   const order: string[] = []
   for (const row of right.slice(1)) {
@@ -149,7 +170,9 @@ export function aggregateRightByKey(right: string[][], keyIdx: number): {
     rows.push(
       headers.map((_, index) => {
         if (index === keyIdx) return group[0]?.[index] ?? key
-        const values = group.map((row) => row[index] ?? '')
+        if (isOverlapColumn(headers[index], fanout)) return ''
+        const counted = numeric[index] ? group.filter((row) => once[index]!(row, key)) : group
+        const values = counted.map((row) => row[index] ?? '')
         if (!numeric[index]) {
           const text = mergeNonNumeric(values, codes[index]!)
           mergedCodes += text.merged
@@ -196,6 +219,7 @@ export function leftJoin(
   left: string[][],
   right: string[][],
   leftFanout?: JoinFanout[],
+  rightFanout?: JoinFanout[],
 ): LeftJoinResult {
   const unjoined: LeftJoinResult = {
     cells: left,
@@ -220,7 +244,7 @@ export function leftJoin(
     return unjoined
   }
 
-  const { rows: rightRows, ...merges } = aggregateRightByKey(right, rightKeyIdx)
+  const { rows: rightRows, ...merges } = aggregateRightByKey(right, rightKeyIdx, rightFanout)
   const extraIndices = rightHeaders.map((_, index) => index).filter((index) => index !== rightKeyIdx)
   const extraHeaders = uniqueHeaders(
     extraIndices.map((index) => rightHeaders[index]!),
@@ -263,10 +287,22 @@ export function leftJoin(
     out.push([...padded, ...extra])
   }
 
-  const fanout =
-    repeatedLeftRows > 0 && extraHeaders.length > 0
-      ? [...(leftFanout ?? []), { key: key.leftKey, columns: extraHeaders }]
-      : leftFanout
+  // The right table may hold amounts that no total can add up, here either.
+  const notAdditive = (rightFanout ?? [])
+    .filter((f) => f.overlap || isShared(right, rightKeyIdx, f.key))
+    .map((f): JoinFanout => ({
+      key: '',
+      columns: extraHeaders.filter((_, i) => f.columns.includes(rightHeaders[extraIndices[i]!]!)),
+      overlap: true,
+      from: f.from,
+    }))
+    .filter((f) => f.columns.length > 0)
+  const copied = extraHeaders.filter((h) => !isOverlapColumn(h, notAdditive))
+  const added = [
+    ...(repeatedLeftRows > 0 && copied.length > 0 ? [{ key: key.leftKey, columns: copied }] : []),
+    ...notAdditive,
+  ]
+  const fanout = added.length > 0 ? [...(leftFanout ?? []), ...added] : leftFanout
   return {
     cells: out,
     key,

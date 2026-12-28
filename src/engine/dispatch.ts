@@ -253,6 +253,7 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
           cells: request.cells,
           rightCells: request.rightCells,
           rightSourceName: request.rightSourceName,
+          rightFanout: request.rightFanout,
           fanout: request.fanout,
         },
         request.action,
@@ -275,7 +276,7 @@ export function engineDispatch(request: EngineRequest): EngineResponse {
     }
 
     case 'forge':
-      return executeForge(request.cells, request.forge, request.fanout)
+      return executeForge(request.cells, request.forge, request.fanout, request.formulas, request.notes)
 
     default: {
       const _exhaustive: never = request

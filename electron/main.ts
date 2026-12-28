@@ -117,6 +117,31 @@ function isHarnessRun() {
   return process.env.CUT_KNOT_SMOKE === '1' || Boolean(process.env.CUT_KNOT_SCREENSHOT)
 }
 
+/**
+ * Since Electron 43 the Open dialog starts in Downloads unless it is given a folder. Files joined
+ * together often sit side by side: start again from the last one used, also after a restart.
+ */
+const lastFolderFile = () => path.join(app.getPath('userData'), 'last-folder.txt')
+
+async function lastFolder() {
+  try {
+    const folder = await fs.promises.readFile(lastFolderFile(), 'utf8')
+    // A network drive that is gone can take 20 s to answer: do not hold the dialog for it.
+    const found = await Promise.race([
+      fs.promises.stat(folder),
+      new Promise<null>((resolve) => setTimeout(resolve, 1000, null)),
+    ])
+    return found?.isDirectory() ? folder : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function rememberFolder(filePath: string) {
+  // Only a convenience: opening the file must work without it.
+  await fs.promises.writeFile(lastFolderFile(), path.dirname(filePath), 'utf8').catch(() => {})
+}
+
 function registerBridge() {
   ipcMain.handle(IPC.openFile, async (event, options?: OpenFileOptions) => {
     if (process.env.CUT_KNOT_SMOKE === '1' && process.env.CUT_KNOT_SMOKE_FILE) {
@@ -125,14 +150,17 @@ function registerBridge() {
 
     const win = BrowserWindow.fromWebContents(event.sender)
     const dialogOptions: Electron.OpenDialogOptions = {
+      defaultPath: await lastFolder(),
       properties: ['openFile'],
       filters: options?.filters ?? defaultFilters(),
     }
     const result = win
       ? await dialog.showOpenDialog(win, dialogOptions)
       : await dialog.showOpenDialog(dialogOptions)
-    if (result.canceled) return null
-    return result.filePaths[0] ?? null
+    const chosen = result.canceled ? undefined : result.filePaths[0]
+    if (!chosen) return null
+    await rememberFolder(chosen)
+    return chosen
   })
 
   ipcMain.handle(IPC.saveFile, async (event, options?: SaveFileOptions) => {
@@ -150,8 +178,9 @@ function registerBridge() {
     const result = win
       ? await dialog.showSaveDialog(win, dialogOptions)
       : await dialog.showSaveDialog(dialogOptions)
-    if (result.canceled) return null
-    return result.filePath ?? null
+    if (result.canceled || !result.filePath) return null
+    await rememberFolder(result.filePath)
+    return result.filePath
   })
 
   ipcMain.handle(IPC.writeFile, async (_event, filePath: unknown, contents: unknown) => {
@@ -283,8 +312,8 @@ async function createWindow() {
     win.webContents.on('did-fail-load', (_event, code, desc, url) => {
       console.error('did-fail-load', code, desc, url)
     })
-    win.webContents.on('console-message', (_event, _level, message) => {
-      console.log('renderer:', message)
+    win.webContents.on('console-message', (event) => {
+      console.log('renderer:', event.message)
     })
   }
 

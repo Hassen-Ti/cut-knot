@@ -71,6 +71,12 @@ export function numberToCell(value: number): string {
   return PLAIN_NUMBER.format(Number(value.toPrecision(15)) || 0).replace('.', ',')
 }
 
+/** `numberToCell` for a result made from `rates` values written with « % », out of `found`. */
+export function mergedToCell(value: number, found: number, rates: number): string {
+  // « 10 % » and « 5 % » make « 15 % »: without its sign, a formula would read 15.
+  return numberToCell(value) + (found > 0 && rates === found ? ' %' : '')
+}
+
 export function isNumericColumn(cells: string[][], col: number): boolean {
   const values: string[] = []
   for (let r = 1; r < cells.length; r += 1) {

@@ -1,4 +1,4 @@
-/** group_by — sum / avg / count by category column (Forge + Board charts). */
+/** group_by — sum / avg / min / max / count by category column (Forge + Board charts). */
 
 import {
   isOverlapColumn,
@@ -7,10 +7,10 @@ import {
   overlapReason,
   type JoinFanout,
 } from '../csv/fanout.ts'
-import { numberToCell, parseNumber, Total } from '../csv/numbers.ts'
+import { mergedToCell, parseNumber, Total } from '../csv/numbers.ts'
 import type { EngineTable } from './types.ts'
 
-export const GROUP_BY_AGGS = ['sum', 'avg', 'count'] as const
+export const GROUP_BY_AGGS = ['sum', 'avg', 'min', 'max', 'count'] as const
 export type GroupByAgg = (typeof GROUP_BY_AGGS)[number]
 
 export type GroupBySpec = {
@@ -42,6 +42,10 @@ function measureLabel(agg: GroupByAgg, column: string): string {
       return `Somme_${column}`
     case 'avg':
       return `Moyenne_${column}`
+    case 'min':
+      return `Min_${column}`
+    case 'max':
+      return `Max_${column}`
     case 'count':
       return `Count_${column}`
     default: {
@@ -77,13 +81,16 @@ export function executeGroupBy(
   }
   if (cIdx < 0) return fail(`Colonne « ${spec.categoryColumn} » introuvable`)
   if (vIdx < 0 && spec.agg !== 'count') return fail(`Colonne « ${spec.valueColumn} » introuvable`)
-  if (spec.agg !== 'count' && isOverlapColumn(spec.valueColumn, fanout)) {
-    return fail(overlapReason(spec.valueColumn))
+  if ((spec.agg === 'sum' || spec.agg === 'avg') && isOverlapColumn(spec.valueColumn, fanout)) {
+    return fail(overlapReason(spec.valueColumn, fanout))
   }
 
   const order: string[] = []
   const sums = new Map<string, Total>()
   const counts = new Map<string, number>()
+  const rates = new Map<string, number>()
+  const extremes = new Map<string, number>()
+  const extreme = spec.agg === 'min' ? Math.min : spec.agg === 'max' ? Math.max : null
   // A joined row counts once per group; the grand total counts it once overall.
   const once = onceCounter(headers, spec.valueColumn, fanout)
   const onceOverall = onceCounter(headers, spec.valueColumn, fanout)
@@ -113,15 +120,22 @@ export function executeGroupBy(
       }
       continue
     }
-    if (onceOverall(row)) {
-      totalSum.add(n)
-      totalCount += 1
+    const first = onceOverall(row)
+    const firstInGroup = once(row, key)
+    if ((extreme || firstInGroup) && String(row[vIdx]).includes('%')) rates.set(key, (rates.get(key) ?? 0) + 1)
+    if (first) totalCount += 1
+    if (firstInGroup) countedInGroups += 1
+    if (extreme) {
+      // Copies made by a join cannot change the smallest or the largest value.
+      extremes.set(key, extreme(n, extremes.get(key) ?? n))
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+      continue
     }
-    if (!once(row, key)) {
+    if (first) totalSum.add(n)
+    if (!firstInGroup) {
       repeated += 1
       continue
     }
-    countedInGroups += 1
     sums.get(key)!.add(n)
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
@@ -139,6 +153,10 @@ export function executeGroupBy(
       case 'avg':
         value = count > 0 ? sums.get(key)!.value / count : 0
         break
+      case 'min':
+      case 'max':
+        value = extremes.get(key) ?? 0
+        break
       case 'count':
         value = count
         break
@@ -149,13 +167,15 @@ export function executeGroupBy(
     }
     values.push(value)
     // A group without any number has no sum and no average: blank, not 0.
-    out.push([key, spec.agg !== 'count' && count === 0 ? '' : numberToCell(value)])
+    out.push([key, spec.agg !== 'count' && count === 0 ? '' : mergedToCell(value, count, rates.get(key) ?? 0)])
   }
 
   let total = before
   if (spec.agg === 'sum') total = totalSum.value
   if (spec.agg === 'avg') total = totalCount > 0 ? totalSum.value / totalCount : 0
-  const overlap = countedInGroups > totalCount
+  if (extreme) total = extremes.size > 0 ? [...extremes.values()].reduce((a, b) => extreme(a, b)) : 0
+  const overlap =
+    countedInGroups > totalCount || (extreme !== null && isOverlapColumn(spec.valueColumn, fanout))
   const after = out.length - 1
   const skipNote =
     (skipped > 0 ? `, ${skipped} valeurs non numériques ignorées` : '') +

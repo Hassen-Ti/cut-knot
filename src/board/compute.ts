@@ -10,6 +10,7 @@ import {
   type ChartKind,
   type ChartSpec,
 } from '../engine/charts.ts'
+import { notesOn, type ColumnNote } from '../formula/columns.ts'
 import { kpiContributingRows } from '../engine/provenance.ts'
 import {
   CHART_H,
@@ -100,6 +101,25 @@ export function upgradeForgeLockKeys(items: BoardItem[], connectors: Connector[]
   })
 }
 
+/** Notes to keep on the table made by joining `right`, whose columns come last in `headers`. */
+export function notesAfterJoin(left: BoardItem, right: BoardItem, rightKey: string, headers: string[]): ColumnNote[] {
+  const brought = (right.cells?.[0] ?? []).filter((h) => h !== rightKey)
+  const names = headers.slice(headers.length - brought.length)
+  const notes: ColumnNote[] = [
+    ...(right.formulas ?? []).flatMap(({ column, note }) =>
+      note ? [{ column, note: `dans « ${right.text} », ${note}` }] : [],
+    ),
+    ...(right.joinedNotes ?? []),
+  ]
+  return [
+    ...(left.joinedNotes ?? []),
+    // The join renames a column whose name was taken.
+    ...notes
+      .filter(({ column }) => brought.includes(column))
+      .map(({ column, note }) => ({ column: names[brought.indexOf(column)]!, note })),
+  ]
+}
+
 function kpiSpecOf(item: BoardItem, cells: string[][] | undefined): KpiSpec | null {
   if (!item.kpiReady) {
     return defaultKpiSpec(cells)
@@ -136,6 +156,8 @@ export function applyCsvToSource(
     text,
     cells: payload.cells,
     joinFanout: undefined,
+    formulas: undefined,
+    joinedNotes: undefined,
     filePath: payload.filePath,
     fileKey: payload.filePath ? cellsFingerprint(payload.cells) : undefined,
     error: undefined,
@@ -213,6 +235,8 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       orphanWarning: undefined,
       fanoutWarning: undefined,
       joinFanout: undefined,
+      formulas: undefined,
+      joinedNotes: undefined,
       joinReport: undefined,
       forgeLocked: undefined,
       forgeLockKey: undefined,
@@ -232,7 +256,13 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     }
     if (inbound.length === 1) {
       const source = inbound[0]!
-      return { ...blank, cells: source.cells, joinFanout: source.joinFanout }
+      return {
+        ...blank,
+        cells: source.cells,
+        joinFanout: source.joinFanout,
+        formulas: source.formulas,
+        joinedNotes: source.joinedNotes,
+      }
     }
     if (inbound.length > 2) {
       return {
@@ -243,7 +273,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
 
     const left = inbound[0]!
     const right = inbound[1]!
-    const joined = leftJoin(left.cells ?? [], right.cells ?? [], left.joinFanout)
+    const joined = leftJoin(left.cells ?? [], right.cells ?? [], left.joinFanout, right.joinFanout)
     const { key, aggregatedRightRows, orphanRightRows } = joined
     const joinDims = (label: string) => goldenDims(item.view === 'apercu' ? 'apercu' : 'chip', label)
     if (!key) {
@@ -263,6 +293,10 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       orphanWarning: joinOrphanLog(right.text, orphanRightRows),
       fanoutWarning: joinFanoutLog(right.text, key, joined.repeatedLeftRows),
       joinFanout: joined.fanout,
+      // The main table keeps its rows and columns, so its formulas still hold — but not the one of
+      // the key: changing its value would leave the amounts of the former key beside it.
+      formulas: left.formulas?.filter((f) => f.column !== key.leftKey),
+      joinedNotes: notesAfterJoin(left, right, key.rightKey, joined.cells[0] ?? []),
       joinReport: {
         main: left.text,
         other: right.text,
@@ -285,6 +319,9 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
     if (!sheet.cells || sheet.cells.length < 2) return `« ${sheet.text} » ne contient aucune ligne`
     return null
   }
+
+  const formulaNotes = (sheet: BoardItem, columns: (string | undefined)[]) =>
+    notesOn(columns, [...(sheet.formulas ?? []), ...(sheet.joinedNotes ?? [])])
 
   const severalSheets = (sheets: BoardItem[]) =>
     sheets.length > 1 ? `Relié à ${sheets.length} feuilles : seule « ${sheets[0]!.text} » est lue` : undefined
@@ -309,7 +346,13 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       kpiDenominator: spec.denominator ?? item.kpiDenominator,
       kpiReady: true,
       kpiSkippedWarning:
-        [severalSheets(sheets), kpiSkippedWarning(result, spec)].filter(Boolean).join(', ') || undefined,
+        [
+          severalSheets(sheets),
+          kpiSkippedWarning(result, spec),
+          ...formulaNotes(sheet, [spec.column, spec.numerator, spec.denominator]),
+        ]
+          .filter(Boolean)
+          .join(', ') || undefined,
     }
   })
 
@@ -361,7 +404,7 @@ export function recomputeBoard(items: BoardItem[], connectors: Connector[]): Boa
       bins: 5,
     }
     const series = computeChartSeries(sheet.cells, spec, sheet.joinFanout)
-    const note = [severalSheets(sheets), series.note].filter(Boolean).join(' · ') || undefined
+    const note = [severalSheets(sheets), series.note, ...formulaNotes(sheet, [value])].filter(Boolean).join(' · ') || undefined
     const chartSeries = note === series.note ? series : { ...series, note }
     return {
       ...item,

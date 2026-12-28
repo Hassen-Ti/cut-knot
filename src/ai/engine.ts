@@ -1,6 +1,6 @@
 /** Deterministic engine that executes typed AI actions. AI never computes; engine does. */
 
-import { isFanoutKey, withoutFanoutColumn, type JoinFanout } from '../csv/fanout.ts'
+import { isFanoutKey, withDecidedColumn, type JoinFanout } from '../csv/fanout.ts'
 import { joinFanoutLog, joinOrphanLog, leftJoin } from '../csv/join.ts'
 import { computeKpi, formatMeasure, kpiSkippedWarning, type KpiSpec } from '../csv/kpi.ts'
 import { parseNumber } from '../csv/numbers.ts'
@@ -13,6 +13,8 @@ export type EngineContext = {
   /** Optional right table for join. */
   rightCells?: string[][]
   rightSourceName?: string
+  /** Columns of `rightCells` copied by an earlier join. */
+  rightFanout?: JoinFanout[]
   /** Columns of `cells` copied by an earlier join. */
   fanout?: JoinFanout[]
 }
@@ -181,7 +183,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
         return fail(cells, 'Join requires a right-side Source')
       }
       const before = Math.max(0, cells.length - 1)
-      const joined = leftJoin(cells, right, ctx.fanout)
+      const joined = leftJoin(cells, right, ctx.fanout, ctx.rightFanout)
       const name = ctx.rightSourceName ?? action.rightSourceName ?? 'right'
       const orphanLog = joinOrphanLog(name, joined.orphanRightRows)
       const after = Math.max(0, joined.cells.length - 1)
@@ -315,7 +317,7 @@ export function executeAction(ctx: EngineContext, action: AiAction): EngineResul
         cells: out,
         affectedRows: changed,
         note,
-        fanout: withoutFanoutColumn(ctx.fanout, action.targetColumn),
+        fanout: withDecidedColumn(ctx.fanout, action.targetColumn, action.condition.column),
         log: `IF ${action.condition.column} ${action.condition.operator} ${action.condition.value} → ${action.targetColumn}: ${changed} cells set${note ? `, ${note}` : ''}`,
       }
     }

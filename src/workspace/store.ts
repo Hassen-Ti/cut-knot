@@ -8,6 +8,7 @@ import {
 } from '../board/compute.ts'
 import { fileBaseName, type BoardItem, type Connector } from '../board/model.ts'
 import type { JoinFanout } from '../csv/fanout.ts'
+import type { ColumnFormula } from '../formula/columns.ts'
 import {
   emptyProject,
   parseProject,
@@ -31,6 +32,9 @@ export type Notice = {
   text: string
 }
 
+/** A formula typed in Forge but not applied. `column`: the calculated column it is for, '' if new. */
+export type FormulaDraft = { table: string | null; column: string; formula: string; target: string }
+
 export type WorkspaceState = {
   items: BoardItem[]
   connectors: Connector[]
@@ -42,6 +46,8 @@ export type WorkspaceState = {
   unreadFiles: string[]
   /** Changed files whose notice was closed, see `fileId`. */
   closedFileNotices: string[]
+  /** Kept while the user is on another page; neither saved nor undone. */
+  formulaDrafts: FormulaDraft[]
   nextId: number
   /** Body-row indices highlighted via KPI provenance (on linked Golden). */
   provenanceRows: number[]
@@ -74,6 +80,7 @@ let state: WorkspaceState = {
   notices: [],
   unreadFiles: [],
   closedFileNotices: [],
+  formulaDrafts: [],
   nextId: 1,
   provenanceRows: [],
   provenanceKpiId: null,
@@ -340,11 +347,13 @@ export function patchWorkspaceItem(id: string, patch: Partial<BoardItem>) {
  * Apply Engine cells onto a Source or Golden.
  * Goldens keep forgeLocked so KPI recompute uses the materialized table.
  * `fanout`: columns of the new `cells` copied by a join; omit when they did not change.
+ * `formulas`: columns of the new `cells` filled by a formula; without it they become plain values.
  */
 export function applyEngineCells(
   id: string,
   cells: string[][] | undefined,
   fanout?: JoinFanout[],
+  formulas?: ColumnFormula[],
 ) {
   const target = state.items.find((item) => item.id === id)
   if (!target) return
@@ -353,7 +362,7 @@ export function applyEngineCells(
     applyWorkspaceItems(
       // Still outdated if the file changed on disk: only reading it again clears that mark.
       state.items.map((item) =>
-        item.id === id ? { ...item, cells, joinFanout, error: undefined } : item,
+        item.id === id ? { ...item, cells, joinFanout, formulas, error: undefined } : item,
       ),
     )
     return
@@ -368,6 +377,7 @@ export function applyEngineCells(
             ...item,
             cells,
             joinFanout,
+            formulas,
             error: undefined,
             joinStatus: undefined,
             stale: false,
@@ -424,6 +434,11 @@ export function undoLogEntry(logId: string): boolean {
   }
   emit()
   return true
+}
+
+export function setFormulaDrafts(formulaDrafts: FormulaDraft[]) {
+  state = { ...state, formulaDrafts }
+  emit()
 }
 
 export function setComments(comments: PinnedComment[]) {
@@ -485,6 +500,7 @@ export function loadProject(project: CutKnotProject, projectPath?: string | null
     notices: [],
     unreadFiles: [],
     closedFileNotices: [],
+    formulaDrafts: [],
     nextId: project.nextId || 1,
     provenanceRows: [],
     provenanceKpiId: null,
@@ -524,6 +540,7 @@ export function resetWorkspace() {
     notices: [],
     unreadFiles: [],
     closedFileNotices: [],
+    formulaDrafts: [],
     nextId: 1,
     provenanceRows: [],
     provenanceKpiId: null,

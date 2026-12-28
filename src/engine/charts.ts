@@ -556,7 +556,7 @@ export function computeChartSeries(
       spec.kind === 'area' ||
       ((spec.kind === 'bar_vertical' || spec.kind === 'bar_horizontal') && cells.length - 1 <= MAX_BARS)
     if (!drawable || !oneRowPerBar) {
-      return empty(spec.kind, overlapReason(spec.valueColumn!))
+      return empty(spec.kind, overlapReason(spec.valueColumn!, fanout))
     }
   }
 

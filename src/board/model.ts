@@ -1,6 +1,7 @@
 import type { ChartKind, ChartSeriesResult } from '../engine/charts.ts'
 import type { JoinFanout } from '../csv/fanout.ts'
 import type { KpiAgg } from '../csv/kpi.ts'
+import type { ColumnFormula, ColumnNote } from '../formula/columns.ts'
 
 export type ItemType = 'arrow' | 'source' | 'golden' | 'kpi' | 'chart'
 export type SourceView = 'chip' | 'apercu'
@@ -53,6 +54,10 @@ export type BoardItem = {
   fanoutWarning?: string
   /** Columns of `cells` copied by a join — aggregations count each joined row once. */
   joinFanout?: JoinFanout[]
+  /** Columns of `cells` filled by a Forge formula. */
+  formulas?: ColumnFormula[]
+  /** What the formulas of a joined table left out: here its columns are plain values. */
+  joinedNotes?: ColumnNote[]
   kpiAgg?: KpiAgg
   kpiColumn?: string
   kpiNumerator?: string
