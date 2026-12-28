@@ -26,12 +26,13 @@ export const BOARD_TOOL_SHORTCUTS: Record<(typeof BOARD_TOOLS)[number], string> 
   Chart: 'C',
 }
 /** Data tools for Forge — labels match wireframe. */
-export const FORGE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'IF', 'GroupBy'] as const
+export const FORGE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'Formula', 'IF', 'GroupBy'] as const
 export const FORGE_TOOL_LABELS: Record<(typeof FORGE_TOOLS)[number], string> = {
   Select: 'Select',
   Filter: 'Filter',
   Sort: 'Sort',
   SUM: 'SUM',
+  Formula: 'Formule',
   IF: 'IF',
   GroupBy: 'Grouper par',
 }
@@ -129,6 +130,13 @@ function ToolMark({ name }: { name: PaletteTool }) {
       return (
         <svg {...props}>
           <path d="M14 4.5H6.2L11 10 6.2 15.5H14" />
+        </svg>
+      )
+    case 'Formula':
+      return (
+        <svg {...props}>
+          <path d="M9.5 4.2c-2-.6-2.9.5-3.2 2.3L4.8 15.8M4 8.8h5" />
+          <path d="M10.5 9.5l5 6M15.5 9.5l-5 6" />
         </svg>
       )
     case 'IF':

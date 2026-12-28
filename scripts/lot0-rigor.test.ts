@@ -185,7 +185,7 @@ describe('copied rows', () => {
 describe('unknown column or calculation is an error', () => {
   const cells = [['A', 'B'], ['x', '1']]
   const cases: [string, EngineRequest][] = [
-    ['group_by agg', { op: 'group_by', cells, categoryColumn: 'A', valueColumn: 'B', agg: 'max' as 'sum' }],
+    ['group_by agg', { op: 'group_by', cells, categoryColumn: 'A', valueColumn: 'B', agg: 'median' as 'sum' }],
     ['group_by category', { op: 'group_by', cells, categoryColumn: 'Z', valueColumn: 'B', agg: 'sum' }],
     ['group_by value', { op: 'group_by', cells, categoryColumn: 'A', valueColumn: 'Z', agg: 'sum' }],
     ['kpi agg', { op: 'compute_kpi', cells, spec: { agg: 'max' as 'sum', column: 'B' } }],
@@ -199,7 +199,7 @@ describe('unknown column or calculation is an error', () => {
     ['forge sum', { op: 'forge', cells, forge: { tool: 'SUM', column: 'Z' } }],
     ['forge sum of text', { op: 'forge', cells, forge: { tool: 'SUM', column: 'A' } }],
     ['forge sum by', { op: 'forge', cells, forge: { tool: 'SUM', column: 'B', groupBy: 'Z' } }],
-    ['forge group agg', { op: 'forge', cells, forge: { tool: 'GroupBy', categoryColumn: 'A', valueColumn: 'B', agg: 'max' as 'sum' } }],
+    ['forge group agg', { op: 'forge', cells, forge: { tool: 'GroupBy', categoryColumn: 'A', valueColumn: 'B', agg: 'median' as 'sum' } }],
     ['forge if', {
       op: 'forge', cells,
       forge: { tool: 'IF', condition: { column: 'Z', operator: '=', value: 1 }, thenValue: 1, elseValue: 0, targetColumn: 'C' },

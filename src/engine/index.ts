@@ -64,6 +64,7 @@ export {
   type EngineTable,
   type ForgeFilterPredicate,
   type ForgeFilterRequest,
+  type ForgeFormulaRequest,
   type ForgeGroupByRequest,
   type ForgeIfRequest,
   type ForgeRequest,

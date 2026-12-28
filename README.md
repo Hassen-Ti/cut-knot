@@ -46,10 +46,10 @@ npm run build
 npm run preview
 ```
 
-Windows desktop (unsigned portable zip — no installer, no code signing, no auto-update). This target can be built from Linux or Windows without Wine:
+Windows desktop (unsigned portable zip — no installer, no code signing, no auto-update). Build it on Windows x64: the DuckDB binary that goes into the app is the one npm installs for the machine it runs on.
 
 ```bash
 npm run dist:win
 ```
 
-The zip lands in `release/`.
+The zip lands in `release/`. `npm run trial:duckdb` then measures DuckDB inside that app with 5 million rows (about 3 GB of temporary files).

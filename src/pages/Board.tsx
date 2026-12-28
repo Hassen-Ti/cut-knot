@@ -9,7 +9,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { applyCsvToSource, cellsFingerprint, kpiRows } from '../board/compute.ts'
+import { applyCsvToSource, cellsFingerprint, kpiRows, notesAfterJoin } from '../board/compute.ts'
 import {
   droppedCsvFiles,
   loadedCsvFromFile,
@@ -62,7 +62,7 @@ import {
   type ToolName,
 } from '../components/Shell'
 import { ChartBoundary, ChartSvg } from '../components/ChartSvg'
-import { KPI_AGG_LABELS, KPI_AGGS, isKpiAgg, numericColumnNames, parseCsv } from '../csv/index.ts'
+import { findJoinKey, KPI_AGG_LABELS, KPI_AGGS, isKpiAgg, numericColumnNames, parseCsv } from '../csv/index.ts'
 import { AiProposal } from '../components/AiProposal'
 import type { AiAction } from '../ai/actions'
 import {
@@ -75,6 +75,7 @@ import {
   type ChartKind,
 } from '../engine/index.ts'
 import { PICKER_CHART_KINDS } from '../engine/charts.ts'
+import { notesOn, readerOf, refreshFormulas } from '../formula/columns.ts'
 import {
   allocId,
   applyWorkspaceConnectors,
@@ -374,6 +375,14 @@ export default function Board() {
   selectedRef.current = selectedIds
   const marqueeRef = useRef(marquee)
   marqueeRef.current = marquee
+
+  // A click still waiting to see if it is a double one must not write old tables from another page.
+  useEffect(
+    () => () => {
+      if (clickToggleTimer.current) clearTimeout(clickToggleTimer.current)
+    },
+    [],
+  )
 
   /** Keep refs aligned with the store for synchronous harness / IPC callers. */
   const syncRefsFromStore = useCallback(() => {
@@ -716,6 +725,10 @@ export default function Board() {
     (sourceId: string, action: AiAction) => {
       const target = itemsRef.current.find((it) => it.id === sourceId && it.type === 'source')
       if (!target?.cells) throw new Error('Source introuvable ou vide')
+      const reader = action.type === 'drop_column' && readerOf(action.column, target.cells, target.formulas)
+      if (reader) {
+        throw new Error(`« ${action.column} » sert à calculer « ${reader} » : changez d'abord sa formule`)
+      }
       const right =
         action.type === 'join'
           ? itemsRef.current.find((it) => it.type === 'source' && it.id !== sourceId && it.cells?.length)
@@ -726,12 +739,19 @@ export default function Board() {
         fanout: target.joinFanout,
         rightCells: right?.cells,
         rightSourceName: right?.text,
+        rightFanout: right?.joinFanout,
         action,
       })
       if (!result.ok || result.op !== 'ai_action') throw new Error(result.log)
 
+      // A KPI says it by itself; a grouped table no longer can.
+      const missing =
+        action.type === 'sum' && !result.kpi
+          ? notesOn([action.column], [...(target.formulas ?? []), ...(target.joinedNotes ?? [])])
+          : []
+      const log = [result.log, ...missing].join(' · ')
       beginUndoable(
-        `${result.log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
+        `${log} (avant: ${result.beforeRows} lignes, après: ${result.afterRows} lignes)`,
       )
       if (result.kpi) {
         const { title, agg, column, numerator, denominator } = result.kpi
@@ -752,10 +772,27 @@ export default function Board() {
         ])
         applyItems([...itemsRef.current, kpi])
       } else {
+        const joinFanout = result.fanout ?? target.joinFanout
+        // Formulas still hold, as after the same tool in Forge — but not on a grouped table, nor
+        // the one of a column just rewritten, nor the one of a join key (see `recomputeBoard`).
+        const key = right && findJoinKey(target.cells[0] ?? [], right.cells?.[0] ?? [])
+        const replaced = action.type === 'if' ? action.targetColumn : key?.leftKey
+        const formulas =
+          action.type === 'sum' ? [] : (target.formulas ?? []).filter((f) => f.column !== replaced)
+        const table = refreshFormulas({ cells: result.cells, fanout: joinFanout, formulas })
         applyItems(
           itemsRef.current.map((item) =>
             item.id === sourceId
-              ? { ...item, cells: result.cells, joinFanout: result.fanout ?? item.joinFanout }
+              ? {
+                  ...item,
+                  cells: table.cells,
+                  joinFanout: table.fanout,
+                  formulas: table.formulas.length > 0 ? table.formulas : undefined,
+                  joinedNotes:
+                    right && key
+                      ? notesAfterJoin(target, right, key.rightKey, table.cells[0] ?? [])
+                      : item.joinedNotes,
+                }
               : item,
           ),
         )
@@ -765,7 +802,7 @@ export default function Board() {
       return {
         beforeRows: result.beforeRows,
         afterRows: result.afterRows,
-        log: result.log,
+        log,
         measure: result.kpi?.measure,
       }
     },
