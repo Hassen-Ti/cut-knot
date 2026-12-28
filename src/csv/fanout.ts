@@ -13,6 +13,10 @@ export type JoinFanout = {
    * in both « Nord » and « Sud »): each row is right, adding them up is not.
    */
   overlap?: true
+  /** Columns filled by a condition on one of `columns`: every copy got the same answer. */
+  decides?: string[]
+  /** Formula column that adds a copied amount to amounts of its own row: the copied column. */
+  from?: string
 }
 
 /** True when the rows of `column` are subtotals that must not be added together. */
@@ -20,7 +24,9 @@ export function isOverlapColumn(column: string | undefined, fanout: JoinFanout[]
   return column !== undefined && Boolean(fanout?.some((f) => f.overlap && f.columns.includes(column)))
 }
 
-export function overlapReason(column: string): string {
+export function overlapReason(column: string, fanout: JoinFanout[] | undefined): string {
+  const from = fanout?.find((f) => f.overlap && f.from && f.columns.includes(column))?.from
+  if (from) return `« ${column} » contient « ${from} », recopié par la jointure : un total le compterait plusieurs fois`
   return `« ${column} » : ces groupes ne s'additionnent pas`
 }
 
@@ -29,8 +35,21 @@ export const OVERLAP_NOTE = "ces groupes ne s'additionnent pas (une même ligne 
 /** A column rewritten by the user is no longer a copy: every row counts again. */
 export function withoutFanoutColumn(fanout: JoinFanout[] | undefined, column: string): JoinFanout[] {
   return (fanout ?? [])
-    .map((f) => ({ ...f, columns: f.columns.filter((c) => c !== column) }))
+    .map((f) => ({
+      ...f,
+      columns: f.columns.filter((c) => c !== column),
+      ...(f.decides && { decides: f.decides.filter((c) => c !== column) }),
+    }))
     .filter((f) => f.columns.length > 0)
+}
+
+/** `column` was just rewritten by a condition on `by`. */
+export function withDecidedColumn(fanout: JoinFanout[] | undefined, column: string, by: string): JoinFanout[] {
+  return withoutFanoutColumn(fanout, column).map((f) =>
+    !f.overlap && (f.key === by || f.columns.includes(by) || f.decides?.includes(by))
+      ? { ...f, decides: [...(f.decides ?? []), column] }
+      : f,
+  )
 }
 
 /** The join key tells copies apart, so it cannot be rewritten while copies exist. */

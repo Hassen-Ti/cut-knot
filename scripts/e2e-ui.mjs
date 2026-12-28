@@ -405,6 +405,294 @@ try {
     assert.equal(hit.occluded, false, JSON.stringify(hit))
   })
 
+  await test('Forge formula: typed, previewed, applied, edited, undone', async () => {
+    const cellsOf = (name) =>
+      page.evaluate((label) => {
+        const heads = [...document.querySelectorAll('table.sheet thead tr')]
+          .map((tr) => [...tr.children].map((c) => c.textContent.trim()))
+          .find((row) => row.includes(label))
+        if (!heads) return null
+        const at = heads.indexOf(label)
+        return [...document.querySelectorAll('table.sheet tbody tr:not(.virt-spacer)')].map((tr) =>
+          tr.children[at].textContent.trim(),
+        )
+      }, name)
+    const number = (text) => Number(text.replace(/\s/g, '').replace(',', '.'))
+    const km = await cellsOf('Km')
+    const bar = page.getByLabel('Contenu de la cellule')
+    const input = page.getByTestId('formula-input')
+    const preview = page.getByTestId('formula-preview')
+    await page.locator('table.sheet tbody tr:not(.virt-spacer) td').nth(1).click()
+
+    // « = » in the bar starts a formula, and typing goes on without losing a character.
+    await bar.click()
+    await page.keyboard.press('Control+A')
+    await page.keyboard.type('=2*Km+1')
+    assert.equal(await input.inputValue(), '2*Km+1')
+    assert.match(await preview.textContent(), new RegExp(`Premières lignes : ${String(number(km[0]) * 2 + 1).replace('.', ',')}`))
+
+    // Clicking a header adds its column at the caret.
+    await input.fill('')
+    await page.locator('table.sheet th.col-head', { hasText: /^Km$/ }).click()
+    await page.keyboard.type('/')
+    assert.equal(await input.inputValue(), '[Km]/')
+    assert.match(await preview.textContent(), /incomplète/)
+    await page.getByLabel('Insérer une fonction').selectOption('MAX')
+    await page.keyboard.type('10;20')
+    assert.equal(await input.inputValue(), '[Km]/MAX(10;20 ; )')
+    await page.getByTestId('forge-appliquer').click()
+    assert.match(await page.getByTestId('forge-status').textContent(), /manque une valeur/)
+    await input.fill('SI(ET([Km]>0;[Km]<100);"court";[Km]*2)')
+    await page.getByLabel('Colonne à remplir').fill('Distance')
+    await page.keyboard.press('Enter')
+    const want = (factor) => km.map((k) => (number(k) > 0 && number(k) < 100 ? 'court' : number(k) * factor))
+    const got = async () => (await cellsOf('Distance')).map((v) => (v === 'court' ? v : number(v)))
+    await page.waitForFunction(() => document.querySelector('table.sheet').textContent.includes('Distance'))
+    assert.deepEqual(await got(), want(2))
+    assert.equal(await input.count(), 0)
+
+    // The cell shows its formula; changing it changes the same column.
+    await page.locator('table.sheet tbody tr:not(.virt-spacer)').first().locator('td').last().click()
+    assert.match(await bar.inputValue(), /^=SI\(ET\(\[Km\]>0/)
+    await bar.click()
+    await page.keyboard.press('End')
+    await page.keyboard.type('+0')
+    assert.equal(await page.getByLabel('Colonne à remplir').inputValue(), 'Distance')
+    assert.match(await input.inputValue(), /\)\+0$/)
+    await input.fill('SI(ET([Km]>0;[Km]<100);"court";[Km]*3)')
+    await page.keyboard.press('Enter')
+    await sleep(150)
+    assert.deepEqual(await got(), want(3))
+
+    // Two undos bring the table back as it was.
+    await page.locator('table.sheet tbody td').nth(1).click()
+    await page.keyboard.press('Control+z')
+    assert.deepEqual(await got(), want(2))
+    await page.keyboard.press('Control+z')
+    assert.equal(await cellsOf('Distance'), null)
+  })
+
+  await test('Forge formula: no key lands in the wrong place, nothing typed is lost', async () => {
+    const bar = page.getByLabel('Contenu de la cellule')
+    const input = page.getByTestId('formula-input')
+    const preview = page.getByTestId('formula-preview')
+    const target = page.getByLabel('Colonne à remplir')
+    const tool = (name) => page.getByRole('button', { name, exact: true })
+    const cell = page.locator('table.sheet tbody tr:not(.virt-spacer) td').nth(1)
+    const header = page.locator('table.sheet th.col-head', { hasText: /^Km$/ })
+    const sheet = () => page.locator('table.sheet').textContent()
+
+    // With the tool already open, « = » in the bar still goes to the formula, not to the cell.
+    await tool('Formule').click()
+    await cell.click()
+    const before = await sheet()
+    await bar.click()
+    await page.keyboard.press('Control+A')
+    await page.keyboard.type('=Km*2')
+    assert.equal(await input.inputValue(), 'Km*2')
+
+    // Clicking the open tool, or going through another one, keeps what is typed.
+    await tool('Formule').click()
+    assert.equal(await input.inputValue(), 'Km*2')
+    await tool('Sort').click()
+    await tool('Formule').click()
+    assert.equal(await input.inputValue(), 'Km*2')
+
+    // A column inserted then cleared leaves nothing to apply.
+    await input.fill('')
+    await header.click()
+    assert.equal(await input.inputValue(), '[Km]')
+    await page.keyboard.press('Control+A')
+    await page.keyboard.press('Delete')
+    assert.match(await preview.textContent(), /Cliquez sur un en-tête/)
+    await page.keyboard.press('Enter')
+    assert.match(await page.getByTestId('forge-status').textContent(), /Écrivez une formule/)
+    assert.equal(await sheet(), before)
+
+    // Keyboard only: arrows open the list, they do not insert its first line.
+    await page.getByLabel('Insérer une colonne').focus()
+    await page.keyboard.press('ArrowDown')
+    assert.equal(await input.inputValue(), '')
+    await page.keyboard.press('Escape')
+
+    // Correcting the middle of a formula from the bar keeps the caret there.
+    await target.fill('Essai')
+    await input.fill('[Km]*2+10')
+    await page.keyboard.press('Enter')
+    await page.locator('table.sheet tbody tr:not(.virt-spacer)').first().locator('td').last().click()
+    assert.equal(await bar.inputValue(), '=[Km]*2+10')
+    await bar.click()
+    await page.keyboard.press('End')
+    for (let i = 0; i < 3; i += 1) await page.keyboard.press('ArrowLeft')
+    await page.keyboard.type('50')
+    assert.equal(await input.inputValue(), '[Km]*250+10')
+    await page.getByTestId('forge-effacer').click()
+
+    // The « Si » tool does not aim at the formula column.
+    await tool('IF').click()
+    assert.equal(await target.inputValue(), 'Résultat')
+    await page.getByTestId('forge-effacer').click()
+    await cell.click()
+    await page.keyboard.press('Control+z')
+    assert.equal(await sheet(), before)
+  })
+
+  await test('Forge formula: one draft per column, and only of what was typed', async () => {
+    const bar = page.getByLabel('Contenu de la cellule')
+    const input = page.getByTestId('formula-input')
+    const target = page.getByLabel('Colonne à remplir')
+    const tool = (name) => page.getByRole('button', { name, exact: true })
+    const cell = page.locator('table.sheet tbody tr:not(.virt-spacer) td').nth(1)
+    const last = page.locator('table.sheet tbody tr:not(.virt-spacer)').first().locator('td').last()
+    const header = page.locator('table.sheet th.col-head', { hasText: /^Km$/ })
+    const sheet = () => page.locator('table.sheet').textContent()
+    const before = await sheet()
+
+    await cell.click()
+    await tool('Formule').click()
+    await target.fill('Dist')
+    await input.fill('[Km]*2')
+    await page.keyboard.press('Enter')
+
+    // Looked at but not changed: after an undo, the form shows the formula as it is now.
+    await last.click()
+    await tool('Formule').click()
+    await input.fill('[Km]*3')
+    await page.keyboard.press('Enter')
+    await tool('Formule').click()
+    assert.equal(await input.inputValue(), '[Km]*3')
+    await page.getByTestId('forge-annuler').click()
+    assert.equal(await input.inputValue(), '[Km]*2')
+    await tool('Sort').click()
+    await cell.click()
+    await tool('Formule').click()
+    assert.deepEqual([await input.inputValue(), await target.inputValue()], ['', 'Calcul'])
+
+    // A name already typed goes with the formula started from the bar.
+    await target.fill('Prix')
+    await tool('Sort').click()
+    await tool('Formule').click()
+    assert.equal(await target.inputValue(), 'Prix')
+    await bar.click()
+    await page.keyboard.press('Control+A')
+    await page.keyboard.type('=Km+5')
+    assert.deepEqual([await input.inputValue(), await target.inputValue()], ['Km+5', 'Prix'])
+
+    // Starting on another column keeps it for later.
+    await last.click()
+    await bar.click()
+    await page.keyboard.press('End')
+    await page.keyboard.type('+1')
+    assert.deepEqual([await input.inputValue(), await target.inputValue()], ['[Km]*2+1', 'Dist'])
+    await page.getByTestId('forge-effacer').click()
+    await cell.click()
+    await tool('Formule').click()
+    assert.deepEqual([await input.inputValue(), await target.inputValue()], ['Km+5', 'Prix'])
+
+    // Ctrl+Z takes back an inserted column, and typing goes on in place.
+    await input.fill('')
+    await input.click()
+    await page.keyboard.type('2*')
+    await header.click()
+    assert.equal(await input.inputValue(), '2*[Km]')
+    await page.keyboard.press('Control+z')
+    await page.keyboard.type('5')
+    assert.match(await input.inputValue(), /^(2\*)?5$/)
+    await page.getByTestId('forge-effacer').click()
+
+    // A character being composed is not cut in two by the move to the formula field.
+    await last.click()
+    await bar.click()
+    await page.keyboard.press('End')
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Input.imeSetComposition', { text: '^', selectionStart: 1, selectionEnd: 1 })
+    await cdp.send('Input.imeSetComposition', { text: 'ê', selectionStart: 1, selectionEnd: 1 })
+    await cdp.send('Input.insertText', { text: 'ê' })
+    assert.equal(await input.inputValue(), '[Km]*2ê')
+    await page.getByTestId('forge-effacer').click()
+
+    // Text that starts with « = »: erasing back to it does not start a formula.
+    await cell.click()
+    await bar.fill('x')
+    await bar.press('Enter')
+    await bar.fill('y=A')
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Delete')
+    assert.equal(await input.count(), 1)
+    await page.getByTestId('forge-effacer').click()
+    await cell.click()
+    await page.keyboard.press('Control+z')
+    await page.keyboard.press('Control+z')
+    assert.equal(await sheet(), before)
+  })
+
+  await test('Forge formula: a draft survives another page, an undo and a second formula', async () => {
+    const bar = page.getByLabel('Contenu de la cellule')
+    const input = page.getByTestId('formula-input')
+    const target = page.getByLabel('Colonne à remplir')
+    const tool = (name) => page.getByRole('button', { name, exact: true })
+    const cell = page.locator('table.sheet tbody tr:not(.virt-spacer) td').nth(1)
+    const last = page.locator('table.sheet tbody tr:not(.virt-spacer)').first().locator('td').last()
+    const sheet = () => page.locator('table.sheet').textContent()
+    const before = await sheet()
+    const address = page.url()
+
+    // Checking a cell, then Escape, goes back to the Board.
+    await cell.click()
+    await tool('Formule').click()
+    await target.fill('Prix')
+    await input.fill('SI([Km]>10;[Km]*2;0)')
+    await cell.click()
+    await page.keyboard.press('Escape')
+    await page.waitForSelector('.board-canvas', { timeout: 10000 })
+    await page.evaluate((url) => {
+      const { pathname, search, hash } = new URL(url)
+      history.pushState({}, '', pathname + search + hash)
+      dispatchEvent(new PopStateEvent('popstate'))
+    }, address)
+    await page.getByTestId('forge-sheet').waitFor()
+    await cell.click()
+    await tool('Formule').click()
+    assert.deepEqual([await input.inputValue(), await target.inputValue()], ['SI([Km]>10;[Km]*2;0)', 'Prix'])
+
+    // « = » in the bar starts another one; Ctrl+Z in the field brings the first one back.
+    await tool('Sort').click()
+    await cell.click()
+    await bar.click()
+    await page.keyboard.press('Control+A')
+    await page.keyboard.type('=Km')
+    assert.equal(await input.inputValue(), 'Km')
+    for (let i = 0; i < 5 && (await input.inputValue()) !== 'SI([Km]>10;[Km]*2;0)'; i += 1) {
+      await page.keyboard.press('Control+z')
+    }
+    assert.equal(await input.inputValue(), 'SI([Km]>10;[Km]*2;0)')
+    assert.equal(await target.inputValue(), 'Prix')
+    await page.getByTestId('forge-effacer').click()
+
+    // Typed for a column that « Annuler » then removed: still offered, as a new formula.
+    await cell.click()
+    await tool('Formule').click()
+    await target.fill('Dist')
+    await input.fill('[Km]*2')
+    await page.keyboard.press('Enter')
+    await last.click()
+    await tool('Formule').click()
+    await input.fill('[Km]*3+1')
+    await page.getByTestId('forge-annuler').click()
+    await tool('Sort').click()
+    await cell.click()
+    await tool('Formule').click()
+    assert.deepEqual([await input.inputValue(), await target.inputValue()], ['[Km]*3+1', 'Dist'])
+    await input.fill('[Km]*5')
+    await page.keyboard.press('Enter')
+    await last.click()
+    await tool('Formule').click()
+    assert.equal(await input.inputValue(), '[Km]*5')
+    await page.getByTestId('forge-effacer').click()
+    await page.getByTestId('forge-annuler').click()
+    assert.equal(await sheet(), before)
+  })
+
   await test('Retour au canevas returns to board', async () => {
     await page.getByTestId('retour-canevas').click()
     await page.waitForSelector('.board-canvas', { timeout: 10000 })
@@ -454,6 +742,32 @@ try {
     // Soft assert: measure text is still a finite-looking string
     assert.ok(after && after.trim().length > 0)
     void before
+  })
+
+  await test('AI actions never leave a calculated column wrong in silence', async () => {
+    const result = await page.evaluate(() => {
+      const api = window.__cutknotBoard
+      const id = api.createSource(168, 700)
+      const source = () => api.getState().items.find((i) => i.id === id)
+      const project = JSON.parse(api.saveProjectJson())
+      Object.assign(project.items.find((i) => i.id === id), {
+        cells: [['Z', 'M', 'K', 'R'], ['n', '100', '50', '2'], ['n', '90', '0', ''], ['s', '30', '10', '3']],
+        formulas: [{ column: 'R', formula: '[M]/[K]', note: '1 ligne sans résultat (division par zéro : 1)' }],
+      })
+      api.loadProjectJson(JSON.stringify(project))
+      let refused = ''
+      try {
+        api.acceptSimulatedProposal(id, { type: 'drop_column', column: 'K' })
+      } catch (error) {
+        refused = error.message
+      }
+      const kept = source().cells[0].join()
+      const grouped = api.acceptSimulatedProposal(id, { type: 'sum', column: 'R', groupBy: 'Z' })
+      return { refused, kept, log: grouped.log }
+    })
+    assert.match(result.refused, /« K » sert à calculer « R »/)
+    assert.equal(result.kept, 'Z,M,K,R')
+    assert.match(result.log, /« R » : 1 ligne sans résultat/)
   })
 
   // Fresh 1440×900 vision screenshots for PR

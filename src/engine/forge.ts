@@ -3,12 +3,15 @@
 import { executeAction } from '../ai/engine.ts'
 import type { JoinFanout } from '../csv/fanout.ts'
 import { computeKpi, formatMeasure, kpiSkippedWarning } from '../csv/kpi.ts'
+import { notesOn, refreshFormulas, setFormula, type ColumnFormula, type ColumnNote } from '../formula/columns.ts'
+import { FormulaError } from '../formula/parse.ts'
 import { executeGroupBy } from './groupby.ts'
 import type {
   EngineErrorResponse,
   EngineForgeResponse,
   EngineTable,
   ForgeFilterRequest,
+  ForgeFormulaRequest,
   ForgeGroupByRequest,
   ForgeIfRequest,
   ForgeRequest,
@@ -238,9 +241,62 @@ function runGroupBy(
   }
 }
 
+function runFormula(
+  cells: EngineTable,
+  forge: ForgeFormulaRequest,
+  fanout: JoinFanout[] | undefined,
+  formulas: ColumnFormula[],
+): EngineForgeResponse | EngineErrorResponse {
+  const rows = rowCount(cells)
+  if (cells.length === 0) return fail(cells, 'Aucune donnée')
+  try {
+    const result = setFormula({ cells, fanout, formulas }, forge.targetColumn, forge.formula)
+    const { column, formula, note } = result.formulas.at(-1)!
+    return {
+      op: 'forge',
+      ok: true,
+      ...result,
+      tool: 'Formula',
+      beforeRows: rows,
+      afterRows: rows,
+      affectedRows: rows,
+      note,
+      log: `${column} = ${formula}${note ? ` · ${note}` : ''}`,
+    }
+  } catch (error) {
+    if (error instanceof FormulaError) return fail(cells, error.message)
+    throw error
+  }
+}
+
 export function executeForge(
   cells: EngineTable,
   forge: ForgeRequest,
+  fanout?: JoinFanout[],
+  formulas: ColumnFormula[] = [],
+  notes: ColumnNote[] = [],
+): EngineForgeResponse | EngineErrorResponse {
+  if (forge.tool === 'Formula') return runFormula(cells, forge, fanout, formulas)
+  const result = runTool(cells, forge, fanout)
+  if (!result.ok) return result
+  if (forge.tool === 'SUM' || forge.tool === 'GroupBy') {
+    // Rows a formula left blank are missing from these totals: say so, as a KPI does.
+    const column = forge.tool === 'SUM' ? forge.column : forge.valueColumn
+    for (const note of notesOn([column], [...formulas, ...notes])) {
+      result.note = [result.note, note].filter(Boolean).join(' · ')
+      result.log += ` · ${note}`
+    }
+  }
+  if (result.cells === cells || formulas.length === 0) return result
+  // A grouped table has none of the columns the formulas read.
+  if (forge.tool === 'GroupBy' || forge.tool === 'SUM') return { ...result, formulas: [] }
+  const kept = forge.tool === 'IF' ? formulas.filter((f) => f.column !== forge.targetColumn) : formulas
+  return { ...result, ...refreshFormulas({ cells: result.cells, fanout: result.fanout ?? fanout, formulas: kept }) }
+}
+
+function runTool(
+  cells: EngineTable,
+  forge: Exclude<ForgeRequest, ForgeFormulaRequest>,
   fanout?: JoinFanout[],
 ): EngineForgeResponse | EngineErrorResponse {
   switch (forge.tool) {

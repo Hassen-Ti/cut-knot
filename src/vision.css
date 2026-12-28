@@ -777,6 +777,23 @@ body {
 .forge-context-bar input {
   width: 110px;
 }
+.forge-context-bar .formula-input {
+  flex: 1;
+  min-width: 260px;
+  max-width: none;
+  font-family: ui-monospace, Consolas, monospace;
+}
+.forge-context-bar .formula-preview {
+  flex-basis: 100%;
+  max-height: 60px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: #475569;
+}
+.forge-context-bar .formula-preview.is-error {
+  color: #b91c1c;
+}
 .forge-context-bar .ctx-label {
   font-size: 11px;
   font-weight: 600;
