@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from 'react'
 import type { BoardItem, Connector } from '../board/model.ts'
 import type { JoinFanout } from '../csv/fanout.ts'
+import type { ColumnFormula } from '../formula/columns.ts'
 import type { PinnedComment } from '../engine/project.ts'
 import {
   addPinnedComment,
@@ -28,8 +29,13 @@ function snapshot(): WorkspaceState {
 export type WorkspaceApi = WorkspaceState & {
   applyItems: (next: BoardItem[]) => void
   applyConnectors: (next: Connector[]) => void
-  /** `fanout`: pass the engine's `result.fanout` along with its `result.cells`. */
-  applyCells: (id: string, cells: string[][] | undefined, fanout?: JoinFanout[]) => void
+  /** Pass the engine's `result.fanout` and `result.formulas` along with its `result.cells`. */
+  applyCells: (
+    id: string,
+    cells: string[][] | undefined,
+    fanout?: JoinFanout[],
+    formulas?: ColumnFormula[],
+  ) => void
   pushLog: (action: string, state?: TimelineEntry['state']) => void
   /** Snapshot + log before a reversible Forge/AI mutation. */
   beginUndoable: (action: string, state?: TimelineEntry['state']) => string
@@ -54,8 +60,8 @@ export function useWorkspace(): WorkspaceApi {
   }, [])
 
   const applyCells = useCallback(
-    (id: string, cells: string[][] | undefined, fanout?: JoinFanout[]) => {
-      applyEngineCells(id, cells, fanout)
+    (id: string, cells: string[][] | undefined, fanout?: JoinFanout[], formulas?: ColumnFormula[]) => {
+      applyEngineCells(id, cells, fanout, formulas)
     },
     [],
   )

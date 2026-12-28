@@ -13,16 +13,22 @@ import {
   type BoardItem,
   type Connector,
 } from '../board/model.ts'
+import { FormulaFields } from '../components/FormulaFields'
 import { Footer, FORGE_TOOLS, Shell3, Tools, WhatIveDone } from '../components/Shell'
-import { isFanoutKey, lockedCellReason, numericColumnNames, parseNumber } from '../csv/index.ts'
+import { isFanoutKey, lockedCellReason, numberToCell, numericColumnNames, parseNumber } from '../csv/index.ts'
 import { engineDispatch, type GroupByAgg } from '../engine/index.ts'
+import { refreshFormulas } from '../formula/columns.ts'
+import { insertInField, typeInField } from '../formula/insert.ts'
+import { columnToken } from '../formula/parse.ts'
 import type { ForgeIfRequest, ForgeRequest } from '../engine/types.ts'
 import {
   allocId,
   getWorkspace,
+  setFormulaDrafts,
   undoableEntries,
   undoLast,
   workspaceTables,
+  type FormulaDraft,
 } from '../workspace/store.ts'
 import { useWorkspace } from '../workspace/useWorkspace.ts'
 
@@ -45,6 +51,8 @@ type ToolForm = {
   thenValue: string
   elseValue: string
   target: string
+  /** Calculated column whose formula is open; '' for a new one. */
+  formulaOf: string
 }
 
 const EMPTY_FORM: ToolForm = {
@@ -58,6 +66,7 @@ const EMPTY_FORM: ToolForm = {
   thenValue: '',
   elseValue: '',
   target: 'Résultat',
+  formulaOf: '',
 }
 
 const TOOL_LABELS: Record<ForgeRequest['tool'], string> = {
@@ -65,6 +74,7 @@ const TOOL_LABELS: Record<ForgeRequest['tool'], string> = {
   Filter: 'Filtre',
   Sort: 'Tri',
   SUM: 'Somme',
+  Formula: 'Formule',
   IF: 'Si',
   GroupBy: 'Grouper par',
 }
@@ -72,6 +82,8 @@ const TOOL_LABELS: Record<ForgeRequest['tool'], string> = {
 const AGG_LABELS: Record<GroupByAgg, string> = {
   sum: 'Somme',
   avg: 'Moyenne',
+  min: 'Minimum',
+  max: 'Maximum',
   count: 'Nombre de lignes',
 }
 
@@ -96,8 +108,22 @@ function nowHHMM() {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-function fmtCell(v: string): string {
-  return v
+const FOUR_DECIMALS = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 4, useGrouping: false })
+const FOUR_DIGITS = new Intl.NumberFormat('fr-FR', { maximumSignificantDigits: 4, useGrouping: false })
+
+/** A calculated 0,333333333333333 is shown as 0,3333; the cell keeps every digit. */
+function shortNumber(text: string): string {
+  const value = parseNumber(text)
+  // Only what a calculation wrote: a code such as 007,1234 or 1,1000 is shown whole.
+  if (value === null || !/,\d{3,}$/.test(text) || numberToCell(value) !== text) return text
+  return (Math.abs(value) >= 1 ? FOUR_DECIMALS : FOUR_DIGITS).format(value)
+}
+
+/** « Calcul », or « Calcul 2 »… so that a new formula never replaces a column by accident. */
+function freeName(headers: string[]): string {
+  let name = 'Calcul'
+  for (let n = 2; headers.includes(name); n += 1) name = `Calcul ${n}`
+  return name
 }
 
 function cellRef(r: number, c: number) {
@@ -175,6 +201,7 @@ export default function Forge() {
     beginUndoable,
     undo,
     provenanceKpiId,
+    formulaDrafts,
   } = useWorkspace()
   // Sheets without data stay listed: each one explains why it is empty.
   const sheets = items.filter((it) => it.type === 'source' || it.type === 'golden')
@@ -219,6 +246,7 @@ export default function Forge() {
   const [forgeTool, setForgeTool] = useState<string>('Select')
   const [form, setForm] = useState<ToolForm>(EMPTY_FORM)
   const patchForm = (patch: Partial<ToolForm>) => setForm((prev) => ({ ...prev, ...patch }))
+  const formulaRef = useRef<HTMLInputElement>(null)
   const [aiJournal, setAiJournal] = useState<{ title: string; detail: string } | null>({
     title: 'Filtrer Km > 100',
     detail: 'Proposition déterministe (fixture) — accepter applique le filtre sur la feuille active.',
@@ -308,6 +336,10 @@ export default function Forge() {
     const text = typed.text.trim()
     // Untouched, or really the same: removing a space is a change.
     if (typed.text === before || text === before) return
+    if (table.formulas?.some((f) => f.column === column)) {
+      setCellError(`« ${column} » est calculée : changez sa formule, pas une cellule`)
+      return
+    }
     const reason = lockedCellReason(tableCells, typed.r, column, table.joinFanout)
     if (reason) {
       // The key belongs to the main table, the copied values to the other one.
@@ -318,7 +350,18 @@ export default function Forge() {
     beginUndoable(`${cellRef(typed.r, typed.c)} : « ${before} » → « ${text} »`)
     const next = tableCells.slice()
     next[typed.r + 1] = tableCells[0]!.map((_, i) => (i === typed.c ? text : (row[i] ?? '')))
-    applyCells(table.id, next)
+    const earlier = table.formulas ?? []
+    const { cells: filled, fanout, formulas } = refreshFormulas({
+      cells: next,
+      fanout: table.joinFanout,
+      formulas: earlier,
+    })
+    applyCells(table.id, filled, fanout, formulas)
+    // The edit may have broken, or repaired, a calculated row.
+    const changed = formulas.filter((f) => f.note !== earlier.find((b) => b.column === f.column)?.note)
+    if (changed.length > 0) {
+      setStatusMsg(changed.map((f) => `« ${f.column} » : ${f.note ?? 'toutes les lignes ont un résultat'}`).join(' · '))
+    }
   }, [applyCells, beginUndoable, setDraft])
 
   // Leaving the page while typing fires no blur.
@@ -338,6 +381,8 @@ export default function Forge() {
         cells: tableCells,
         forge,
         fanout: table.joinFanout,
+        formulas: table.formulas,
+        notes: table.joinedNotes,
       })
       if (!result.ok || result.op !== 'forge') {
         setStatusMsg(result.log)
@@ -350,7 +395,9 @@ export default function Forge() {
       }
       beginUndoable(result.log)
       // SUM only reads the table: writing it back would drop or set Forge locks for nothing.
-      if (result.cells !== tableCells) applyCells(table.id, result.cells, result.fanout)
+      if (result.cells !== tableCells) {
+        applyCells(table.id, result.cells, result.fanout, result.formulas ?? table.formulas)
+      }
 
       if (result.kpi) {
         const kpiItem: BoardItem = {
@@ -385,11 +432,12 @@ export default function Forge() {
 
       if (result.measure) {
         setStatusMsg(result.log)
-      } else if (forge.tool === 'IF') {
-        const done = `Colonne « ${forge.targetColumn} » remplie (${result.afterRows} lignes)`
+      } else if (forge.tool === 'IF' || forge.tool === 'Formula') {
+        const done = `Colonne « ${forge.targetColumn.trim()} » remplie (${result.afterRows} lignes)`
         setStatusMsg(result.note ? `${done} · ${result.note}` : done)
       } else {
-        setStatusMsg(`${TOOL_LABELS[result.tool]} : ${result.beforeRows} → ${result.afterRows} lignes`)
+        const done = `${TOOL_LABELS[result.tool]} : ${result.beforeRows} → ${result.afterRows} lignes`
+        setStatusMsg(result.note ? `${done} · ${result.note}` : done)
       }
       return result
     },
@@ -426,17 +474,67 @@ export default function Forge() {
 
   const selectedLive = liveSel(selected, rows.length, headers.length)
   const selectedValue = selectedLive ? (rows[selectedLive.r]?.[selectedLive.c] ?? '') : ''
+  const selectedFormula = active?.formulas?.find((f) => f.column === headers[selectedLive?.c ?? -1])
   const barText =
     draft &&
     draft.tableId === activeIdResolved &&
     draft.r === selectedLive?.r &&
     draft.c === selectedLive.c
       ? draft.text
-      : selectedValue
+      : selectedFormula
+        ? `=${selectedFormula.formula}`
+        : selectedValue
 
-  const onBarChange = (text: string) => {
+  const typedDraft = (column: string): FormulaDraft | undefined => {
+    const drafts = formulaDrafts.filter((d) => d.table === activeIdResolved)
+    const own = drafts.find((d) => d.column === column)
+    if (own || column !== '') return own
+    // Typed for a calculated column that is gone since, after « Annuler » for instance.
+    return drafts.find((d) => !active?.formulas?.some((f) => f.column === d.column))
+  }
+  /** What the form shows for a column: the text being typed, or else its formula as it is now. */
+  const formulaDraft = (column: string): FormulaDraft => {
+    const own = active?.formulas?.find((f) => f.column === column)
+    return (
+      typedDraft(column) ?? {
+        table: activeIdResolved,
+        column,
+        formula: own?.formula ?? '',
+        target: own?.column ?? freeName(headers),
+      }
+    )
+  }
+  const openFormula = formulaDraft(form.formulaOf)
+  const otherDrafts = (column: string) => {
+    const typed = typedDraft(column)
+    return formulaDrafts.filter((d) => d !== typed)
+  }
+  const editFormula = (patch: Partial<FormulaDraft>, column = form.formulaOf) =>
+    setFormulaDrafts([...otherDrafts(column), { ...formulaDraft(column), ...patch, column }])
+
+  const onBarChange = (field: HTMLInputElement, how: { composing?: boolean; deleting?: boolean } = {}) => {
     if (!activeIdResolved || !selectedLive) return
+    const text = field.value
+    const caret = field.selectionStart ?? text.length
     setCellError(null)
+    // A file may hold text such as ="00123": only a « = » just typed starts a formula. An accent
+    // being composed stays here until it is complete.
+    const starts =
+      selectedFormula || !barText.trimStart().startsWith('=') || (text.trim() === '=' && !how.deleting)
+    if (starts && !how.composing && text.trimStart().startsWith('=')) {
+      // As in Excel, « = » starts a formula — here for the whole column.
+      const from = text.indexOf('=') + 1
+      const column = selectedFormula?.column ?? ''
+      const start = () => {
+        setDraft(null)
+        openTool('Formula', column)
+        patchForm({ formulaOf: column })
+        // The bar changes this column, whatever name was typed in the form for it.
+        if (column && typedDraft(column)) editFormula({ target: column }, column)
+      }
+      typeInField(() => formulaRef.current, start, text.slice(from), Math.max(0, caret - from))
+      return
+    }
     setDraft({ ...selectedLive, tableId: activeIdResolved, text })
   }
 
@@ -481,6 +579,10 @@ export default function Forge() {
   const onColLetterMouseDown = (e: ReactMouseEvent, ci: number) => {
     if (e.button !== 0) return
     e.preventDefault()
+    if (forgeTool === 'Formula' && formulaRef.current) {
+      insertInField(formulaRef.current, columnToken(headers[ci]!))
+      return
+    }
     leaveField()
     if (filteredCount === 0) return
     const first = filteredIndices ? filteredIndices[0]! : 0
@@ -575,14 +677,18 @@ export default function Forge() {
   const isMultiRange = Boolean(bounds && (bounds.r0 !== bounds.r1 || bounds.c0 !== bounds.c1))
 
   const columns = [...new Set(headers)]
+  const formulaOf = new Map(active?.formulas?.map((f) => [f.column, `= ${f.formula}`]))
   const needsNumbers = forgeTool === 'SUM' || forgeTool === 'GroupBy'
   const numericColumns = needsNumbers ? [...new Set(numericColumnNames(cells))] : []
 
   /** Open a tool's form, filled in from the selected column. Nothing runs before « Appliquer ». */
   const openTool = (tool: string, column = headers[selectedLive?.c ?? 0] ?? '') => {
+    // Clicking the open tool again must not erase the formula being typed.
+    if (tool === 'Formula' && forgeTool === 'Formula') return
     commitDraft()
     setStatusMsg(null)
     if (tool !== 'Filter') setFilters({})
+    if (tool === 'Formula') patchForm({ formulaOf: active?.formulas?.some((f) => f.column === column) ? column : '' })
     const numeric = tool === 'SUM' || tool === 'GroupBy' ? numericColumnNames(cells) : []
     patchForm({
       column,
@@ -597,6 +703,7 @@ export default function Forge() {
 
   const closeTool = () => {
     setFilters({})
+    if (forgeTool === 'Formula') setFormulaDrafts(otherDrafts(form.formulaOf))
     setForgeTool('Select')
   }
 
@@ -623,6 +730,8 @@ export default function Forge() {
           agg: form.agg,
         }
       }
+      case 'Formula':
+        return { tool: 'Formula', formula: openFormula.formula, targetColumn: openFormula.target }
       case 'IF': {
         const targetColumn = form.target.trim()
         if (!targetColumn) return 'Donnez un nom à la colonne à remplir'
@@ -772,6 +881,24 @@ export default function Forge() {
                     onChange={(column) => patchForm({ column })}
                   />
                 ))}
+              {forgeTool === 'Formula' && cells && (
+                <FormulaFields
+                  cells={cells}
+                  formulas={active?.formulas}
+                  formula={openFormula.formula}
+                  target={openFormula.target}
+                  targetNote={
+                    !headers.includes(openFormula.target.trim())
+                      ? null
+                      : active?.formulas?.some((f) => f.column === openFormula.target.trim())
+                        ? '(sa formule sera changée)'
+                        : '(sera remplacée)'
+                  }
+                  fieldRef={formulaRef}
+                  onFormula={(formula) => editFormula({ formula })}
+                  onTarget={(target) => editFormula({ target })}
+                />
+              )}
               {forgeTool === 'IF' && (
                 <>
                   <ColumnSelect
@@ -917,7 +1044,14 @@ export default function Forge() {
                     <input
                       value={barText}
                       disabled={!selectedLive}
-                      onChange={(e) => onBarChange(e.target.value)}
+                      onChange={(e) => {
+                        const { isComposing, inputType } = e.nativeEvent as InputEvent
+                        onBarChange(e.target, {
+                          composing: isComposing,
+                          deleting: inputType?.startsWith('delete'),
+                        })
+                      }}
+                      onCompositionEnd={(e) => onBarChange(e.currentTarget)}
                       onKeyDown={onBarKey}
                       onBlur={commitDraft}
                       aria-label="Contenu de la cellule"
@@ -955,10 +1089,12 @@ export default function Forge() {
                           {headers.map((label, ci) => (
                             <th
                               key={`H-${ci}`}
+                              title={formulaOf.get(label)}
                               className={`col-head${bounds && ci >= bounds.c0 && ci <= bounds.c1 ? ' in-sel' : ''}`}
                               onMouseDown={(e) => onColLetterMouseDown(e, ci)}
                               onDoubleClick={(e) => {
                                 e.preventDefault()
+                                if (forgeTool === 'Formula') return
                                 openTool('Sort', label)
                               }}
                             >
@@ -1001,14 +1137,7 @@ export default function Forge() {
                           const isProv = highlightRows?.has(dataIndex)
                           const statusIdx = headers.findIndex((h) => /statut|status/i.test(h))
                           const statusVal = statusIdx >= 0 ? (row[statusIdx] ?? '') : ''
-                          const ifWarn =
-                            /à vérifier|a verifier|warn|ko/i.test(statusVal) ||
-                            (statusIdx < 0 &&
-                              headers.some(
-                                (h, hi) =>
-                                  /€\/km|eur\/km|cout.*km/i.test(h) &&
-                                  parseFloat((row[hi] ?? '').replace(',', '.')) > 1.3,
-                              ))
+                          const ifWarn = /à vérifier|a verifier|warn|ko/i.test(statusVal)
                           return (
                             <tr
                               key={id}
@@ -1038,7 +1167,7 @@ export default function Forge() {
                                     isMultiRange,
                                 )
                                 const isStatus = /statut|status/i.test(label)
-                                const isComputed = /\/|€\/km|ratio/i.test(label)
+                                const isComputed = formulaOf.has(label) || /\/|€\/km|ratio/i.test(label)
                                 const statusClass = isStatus
                                   ? /ok|valid/i.test(row[ci] ?? '')
                                     ? 'status-ok'
@@ -1049,6 +1178,7 @@ export default function Forge() {
                                 return (
                                   <td
                                     key={ci}
+                                    title={formulaOf.has(label) ? row[ci] : undefined}
                                     className={[
                                       isSel ? 'selected' : '',
                                       inRange ? 'in-range' : '',
@@ -1064,7 +1194,7 @@ export default function Forge() {
                                     }}
                                     onMouseEnter={() => onCellMouseEnter(dataIndex, ci)}
                                   >
-                                    {fmtCell(row[ci] ?? '')}
+                                    {formulaOf.has(label) ? shortNumber(row[ci] ?? '') : (row[ci] ?? '')}
                                   </td>
                                 )
                               })}

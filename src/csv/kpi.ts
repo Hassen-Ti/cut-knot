@@ -68,7 +68,7 @@ export function computeKpi(
       isOverlapColumn(c, fanout),
     )
     if (overlapping && cells.length > 2) {
-      return { value: null, skippedCells: 0, reason: overlapReason(overlapping) }
+      return { value: null, skippedCells: 0, reason: overlapReason(overlapping, fanout) }
     }
   }
 

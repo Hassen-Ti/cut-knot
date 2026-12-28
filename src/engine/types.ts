@@ -4,6 +4,7 @@ import type { AiAction, CreateKpiAction } from '../ai/actions.ts'
 import type { JoinFanout } from '../csv/fanout.ts'
 import type { JoinKey } from '../csv/join.ts'
 import type { KpiAgg, KpiSpec } from '../csv/kpi.ts'
+import type { ColumnFormula, ColumnNote } from '../formula/columns.ts'
 import type { ChartSeriesResult, ChartSpec } from './charts.ts'
 import type { GroupByAgg } from './groupby.ts'
 
@@ -71,6 +72,13 @@ export type ForgeGroupByRequest = {
   agg: GroupByAgg
 }
 
+export type ForgeFormulaRequest = {
+  tool: 'Formula'
+  /** `[Montant] / [Km]`, with or without a leading « = ». */
+  formula: string
+  targetColumn: string
+}
+
 export type ForgeRequest =
   | ForgeSelectRequest
   | ForgeFilterRequest
@@ -78,10 +86,11 @@ export type ForgeRequest =
   | ForgeSumRequest
   | ForgeIfRequest
   | ForgeGroupByRequest
+  | ForgeFormulaRequest
 
 export type ForgeToolName = ForgeRequest['tool']
 
-export const FORGE_ENGINE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'IF', 'GroupBy'] as const
+export const FORGE_ENGINE_TOOLS = ['Select', 'Filter', 'Sort', 'SUM', 'Formula', 'IF', 'GroupBy'] as const
 
 export type EngineLoadCsvRequest = {
   op: 'load_csv'
@@ -140,6 +149,8 @@ export type EngineAiActionRequest = {
   cells: EngineTable
   action: AiAction
   rightCells?: EngineTable
+  /** Columns of `rightCells` copied by an earlier join. */
+  rightFanout?: JoinFanout[]
   rightSourceName?: string
   /** Columns of the table copied by a join — each joined row is counted once. */
   fanout?: JoinFanout[]
@@ -151,6 +162,10 @@ export type EngineForgeRequest = {
   forge: ForgeRequest
   /** Columns of the table copied by a join — each joined row is counted once. */
   fanout?: JoinFanout[]
+  /** Columns filled by a formula, computed again after the tool ran. */
+  formulas?: ColumnFormula[]
+  /** What to say about the other columns next to a total. */
+  notes?: ColumnNote[]
 }
 
 export type EngineRequest =
@@ -293,6 +308,8 @@ export type EngineForgeResponse = {
   note?: string
   /** Copied columns of the new `cells`; absent = same as before the tool ran. */
   fanout?: JoinFanout[]
+  /** Formula columns of the new `cells`; absent = same as before the tool ran. */
+  formulas?: ColumnFormula[]
 }
 
 export type EngineErrorResponse = {
