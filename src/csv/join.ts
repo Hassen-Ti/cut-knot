@@ -1,5 +1,6 @@
-import { formatMeasure } from './kpi.ts'
-import { isNumericColumn, parseNumber } from './numbers.ts'
+import type { JoinFanout } from './fanout.ts'
+import { isNumericColumn, numberToCell, parseNumber, Total } from './numbers.ts'
+import { isGeneratedHeader, uniqueHeaders } from './parse.ts'
 
 export type JoinKey = {
   leftKey: string
@@ -16,7 +17,7 @@ export function joinKeyValue(value: string): string {
 }
 
 /**
- * First header identical in both files (case- and accent-insensitive).
+ * First named header identical in both files (case- and accent-insensitive).
  * If none, first header matching `/id/i` in each file.
  */
 export function findJoinKey(leftHeaders: string[], rightHeaders: string[]): JoinKey | null {
@@ -26,7 +27,8 @@ export function findJoinKey(leftHeaders: string[], rightHeaders: string[]): Join
     if (!rightByNorm.has(norm)) rightByNorm.set(norm, header)
   }
   for (const header of leftHeaders) {
-    const match = rightByNorm.get(normalizeHeader(header))
+    const norm = normalizeHeader(header)
+    const match = norm === '' || isGeneratedHeader(header) ? undefined : rightByNorm.get(norm)
     if (match !== undefined) return { leftKey: header, rightKey: match }
   }
 
@@ -41,46 +43,83 @@ export type LeftJoinResult = {
   key: JoinKey | null
   /** Right-side rows that shared a key with at least one other row. */
   aggregatedRightRows: number
+  /** Text found among the numbers added together, so left out of their sum. */
+  ignoredValues: number
+  /** Numbers taken for codes, so written once although several rows held them. */
+  mergedCodes: number
   /** Right-side rows that had no match in the left table. */
   orphanRightRows: number
+  /** Left rows (blank keys included) that found nothing on the right. */
+  unmatchedLeftRows: number
+  /** Left rows that received a copy of a right row already matched by an earlier row. */
+  repeatedLeftRows: number
+  /** Columns whose values repeat, for aggregations. Includes the left table's own fan-out. */
+  fanout?: JoinFanout[]
 }
 
-function mergeNonNumeric(values: string[]): string {
+/**
+ * « 2A », « REF-12 », « 75 bis »: a column holding one is made of codes, even where a code looks
+ * like a number. Strict on purpose: « 1200EUR », « 100K » or « lot 3 » are found among amounts.
+ */
+const CODE_RE =
+  /^\s*(?:(?!(?:EUR|USD|GBP|CHF)[^\p{L}])\S*\p{L}[-_./]?\d\S*|\d{1,6}-?[A-F]|\d{1,6} ?(?:bis|ter))\s*$/iu
+
+/**
+ * Repeated text and codes are written once. Repeated numbers are all kept: 10 and 10 are two
+ * amounts.
+ */
+function mergeNonNumeric(values: string[], codes: boolean): { cell: string; merged: number } {
+  let merged = 0
   const distinct: string[] = []
   const seen = new Set<string>()
   for (const raw of values) {
     const trimmed = raw.trim()
-    if (seen.has(trimmed)) continue
+    if (trimmed === '') continue
+    if (seen.has(trimmed)) {
+      const number = parseNumber(trimmed) !== null
+      if (number && codes) merged += 1
+      if (!number || codes) continue
+    }
     seen.add(trimmed)
     distinct.push(raw)
   }
-  if (distinct.length <= 1) return distinct[0] ?? ''
-  return distinct.map((value) => value.trim()).join(' | ')
+  if (distinct.length <= 1) return { cell: distinct[0] ?? '', merged }
+  return { cell: distinct.map((value) => value.trim()).join(' | '), merged }
 }
 
-function mergeNumeric(values: string[]): string {
-  const nums: number[] = []
+function mergeNumeric(values: string[]): { cell: string; ignored: number } {
+  const total = new Total()
+  let found = 0
+  let ignored = 0
   for (const raw of values) {
     if (raw.trim() === '') continue
     const n = parseNumber(raw)
-    if (n !== null) nums.push(n)
+    if (n === null) {
+      ignored += 1
+      continue
+    }
+    total.add(n)
+    found += 1
   }
-  if (nums.length === 0) return ''
-  return formatMeasure(
-    nums.reduce((a, b) => a + b, 0),
-    'sum',
-  )
+  return { cell: found === 0 ? '' : numberToCell(total.value), ignored }
 }
 
 /** One right row per join key. Numeric extras SUM; other extras stay or join with ` | `. */
 export function aggregateRightByKey(right: string[][], keyIdx: number): {
   rows: string[][]
   aggregatedRightRows: number
+  ignoredValues: number
+  mergedCodes: number
 } {
   const headers = right[0] ?? []
-  if (headers.length === 0) return { rows: right, aggregatedRightRows: 0 }
+  if (headers.length === 0) return { rows: right, aggregatedRightRows: 0, ignoredValues: 0, mergedCodes: 0 }
 
   const numeric = headers.map((_, index) => index !== keyIdx && isNumericColumn(right, index))
+  const codes = headers.map(
+    (_, index) =>
+      !numeric[index] &&
+      right.slice(1).some((row) => CODE_RE.test(row[index] ?? '') && parseNumber(row[index] ?? '') === null),
+  )
   const groups = new Map<string, string[][]>()
   const order: string[] = []
   for (const row of right.slice(1)) {
@@ -95,8 +134,12 @@ export function aggregateRightByKey(right: string[][], keyIdx: number): {
   }
 
   let aggregatedRightRows = 0
+  let ignoredValues = 0
+  let mergedCodes = 0
   const rows: string[][] = [headers]
   for (const key of order) {
+    // Blank keys never join: nothing to add together.
+    if (key === '') continue
     const group = groups.get(key) ?? []
     if (group.length > 1) aggregatedRightRows += group.length
     if (group.length === 1) {
@@ -107,11 +150,18 @@ export function aggregateRightByKey(right: string[][], keyIdx: number): {
       headers.map((_, index) => {
         if (index === keyIdx) return group[0]?.[index] ?? key
         const values = group.map((row) => row[index] ?? '')
-        return numeric[index] ? mergeNumeric(values) : mergeNonNumeric(values)
+        if (!numeric[index]) {
+          const text = mergeNonNumeric(values, codes[index]!)
+          mergedCodes += text.merged
+          return text.cell
+        }
+        const sum = mergeNumeric(values)
+        ignoredValues += sum.ignored
+        return sum.cell
       }),
     )
   }
-  return { rows, aggregatedRightRows }
+  return { rows, aggregatedRightRows, ignoredValues, mergedCodes }
 }
 
 export function joinAggregateLog(sourceName: string, aggregatedRightRows: number): string | undefined {
@@ -126,36 +176,61 @@ export function joinOrphanLog(sourceName: string, orphanRightRows: number): stri
   return `Join with ${sourceName}: ${orphanRightRows} ${noun}`
 }
 
+export function joinFanoutLog(
+  sourceName: string,
+  key: JoinKey | null,
+  repeatedLeftRows: number,
+): string | undefined {
+  if (!key || repeatedLeftRows <= 0) return undefined
+  const noun = repeatedLeftRows === 1 ? 'ligne reçoit une copie' : 'lignes reçoivent une copie'
+  return `Join with ${sourceName}: clé « ${key.leftKey} » répétée, ${repeatedLeftRows} ${noun}, comptée une seule fois dans les calculs`
+}
+
 /**
  * Left-join on the shared key. Right-side duplicate keys are aggregated first
  * so Golden keeps exactly one row per left row.
  * 
  * Blank keys NEVER join, even if both sides have blank keys.
  */
-export function leftJoin(left: string[][], right: string[][]): LeftJoinResult {
-  if (left.length === 0) return { cells: left, key: null, aggregatedRightRows: 0, orphanRightRows: 0 }
+export function leftJoin(
+  left: string[][],
+  right: string[][],
+  leftFanout?: JoinFanout[],
+): LeftJoinResult {
+  const unjoined: LeftJoinResult = {
+    cells: left,
+    key: null,
+    aggregatedRightRows: 0,
+    ignoredValues: 0,
+    mergedCodes: 0,
+    orphanRightRows: 0,
+    unmatchedLeftRows: 0,
+    repeatedLeftRows: 0,
+    fanout: leftFanout,
+  }
+  if (left.length === 0) return unjoined
   const leftHeaders = left[0] ?? []
   const rightHeaders = right[0] ?? []
   const key = findJoinKey(leftHeaders, rightHeaders)
-  if (!key) return { cells: left, key: null, aggregatedRightRows: 0, orphanRightRows: 0 }
+  if (!key) return unjoined
 
   const leftKeyIdx = leftHeaders.indexOf(key.leftKey)
   const rightKeyIdx = rightHeaders.indexOf(key.rightKey)
   if (leftKeyIdx < 0 || rightKeyIdx < 0) {
-    return { cells: left, key: null, aggregatedRightRows: 0, orphanRightRows: 0 }
+    return unjoined
   }
 
-  const { rows: rightRows, aggregatedRightRows } = aggregateRightByKey(right, rightKeyIdx)
-  const rightExtra = rightHeaders
-    .map((header, index) => ({ header, index }))
-    .filter((col) => col.index !== rightKeyIdx)
+  const { rows: rightRows, ...merges } = aggregateRightByKey(right, rightKeyIdx)
+  const extraIndices = rightHeaders.map((_, index) => index).filter((index) => index !== rightKeyIdx)
+  const extraHeaders = uniqueHeaders(
+    extraIndices.map((index) => rightHeaders[index]!),
+    leftHeaders,
+  )
 
-  const outHeaders = [...leftHeaders, ...rightExtra.map((col) => col.header)]
+  const outHeaders = [...leftHeaders, ...extraHeaders]
   const rightIndex = new Map<string, string[]>()
   for (const row of rightRows.slice(1)) {
-    const raw = joinKeyValue(row[rightKeyIdx] ?? '')
-    if (raw === '') continue
-    if (!rightIndex.has(raw)) rightIndex.set(raw, row)
+    rightIndex.set(joinKeyValue(row[rightKeyIdx] ?? ''), row)
   }
 
   const leftKeys = new Set<string>()
@@ -170,13 +245,35 @@ export function leftJoin(left: string[][], right: string[][]): LeftJoinResult {
     if (!leftKeys.has(raw)) orphanRightRows++
   }
 
+  let repeatedLeftRows = 0
+  let unmatchedLeftRows = 0
+  const matchedKeys = new Set<string>()
   const out: string[][] = [outHeaders]
   for (const row of left.slice(1)) {
     const keyVal = joinKeyValue(row[leftKeyIdx] ?? '')
     const match = keyVal === '' ? undefined : rightIndex.get(keyVal)
-    const extra = rightExtra.map((col) => match?.[col.index] ?? '')
+    if (match) {
+      if (matchedKeys.has(keyVal)) repeatedLeftRows++
+      matchedKeys.add(keyVal)
+    } else {
+      unmatchedLeftRows++
+    }
+    const extra = extraIndices.map((index) => match?.[index] ?? '')
     const padded = leftHeaders.map((_, i) => row[i] ?? '')
     out.push([...padded, ...extra])
   }
-  return { cells: out, key, aggregatedRightRows, orphanRightRows }
+
+  const fanout =
+    repeatedLeftRows > 0 && extraHeaders.length > 0
+      ? [...(leftFanout ?? []), { key: key.leftKey, columns: extraHeaders }]
+      : leftFanout
+  return {
+    cells: out,
+    key,
+    ...merges,
+    orphanRightRows,
+    unmatchedLeftRows,
+    repeatedLeftRows,
+    fanout,
+  }
 }

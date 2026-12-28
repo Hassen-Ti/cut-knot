@@ -419,7 +419,6 @@ describe('Quality metrics — persistence round-trip', () => {
           h: 36,
           text: 'Feuille propre',
           cells: golden,
-          lostRows: 0,
         },
         {
           id: 'k1',

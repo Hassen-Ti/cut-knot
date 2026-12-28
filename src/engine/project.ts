@@ -47,19 +47,24 @@ export function serializeProject(project: CutKnotProject): string {
 }
 
 export function parseProject(json: string): CutKnotProject {
-  const raw = JSON.parse(json) as unknown
+  let raw: unknown
+  try {
+    raw = JSON.parse(json)
+  } catch {
+    throw new Error('Projet abîmé : fichier illisible')
+  }
   if (!raw || typeof raw !== 'object') {
-    throw new Error('Invalid .cutknot: not an object')
+    throw new Error('Ce fichier n’est pas un projet Cut Knot')
   }
   const doc = raw as Partial<CutKnotProject>
   if (doc.kind !== 'cutknot') {
-    throw new Error('Invalid .cutknot: missing kind')
+    throw new Error('Ce fichier n’est pas un projet Cut Knot')
   }
   if (doc.version !== CUTKNOT_VERSION) {
-    throw new Error(`Unsupported .cutknot version: ${String(doc.version)}`)
+    throw new Error(`Projet au format ${String(doc.version)} : mettez Cut Knot à jour`)
   }
   if (!Array.isArray(doc.items) || !Array.isArray(doc.connectors) || !Array.isArray(doc.log)) {
-    throw new Error('Invalid .cutknot: missing items/connectors/log')
+    throw new Error('Projet abîmé : contenu incomplet')
   }
   return {
     version: CUTKNOT_VERSION,

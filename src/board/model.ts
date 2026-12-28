@@ -1,9 +1,29 @@
 import type { ChartKind, ChartSeriesResult } from '../engine/charts.ts'
+import type { JoinFanout } from '../csv/fanout.ts'
 import type { KpiAgg } from '../csv/kpi.ts'
 
 export type ItemType = 'arrow' | 'source' | 'golden' | 'kpi' | 'chart'
 export type SourceView = 'chip' | 'apercu'
 export type JoinStatus = 'no-key'
+
+/** What the last join did, shown on the Golden so the user can check it. */
+export type JoinReport = {
+  /** Main table: every one of its rows is kept. */
+  main: string
+  other: string
+  /** Shared column, or « A = B » when the headers differ. */
+  key: string
+  /** Rows of `other` that shared a key and were added together. */
+  duplicates: number
+  /** Text found among the numbers added together, so left out (absent in older projects). */
+  ignored?: number
+  /** Numbers taken for codes, so written once although several rows held them. */
+  mergedCodes?: number
+  /** Rows of `main` that found nothing in `other`. */
+  unmatched: number
+  /** Rows of `other` that no row of `main` asked for. */
+  unused: number
+}
 
 export type BoardItem = {
   id: string
@@ -19,13 +39,20 @@ export type BoardItem = {
   spark?: number[]
   chartKind?: 'spark' | 'bars' | ChartKind
   filePath?: string
+  /** Fingerprint of the cells read from `filePath`, to notice that the file changed since. */
+  fileKey?: string
   stale?: boolean
+  /** Source: unreadable file. Golden: why it could not be built — it then has no cells. */
   error?: string
   joinStatus?: JoinStatus
   /** Visible What I've done line when the last join aggregated right-side duplicates. */
   joinNote?: string
   /** Visible warning when right rows had no left match. */
   orphanWarning?: string
+  /** Visible warning when a repeated left key made the join copy right rows. */
+  fanoutWarning?: string
+  /** Columns of `cells` copied by a join — aggregations count each joined row once. */
+  joinFanout?: JoinFanout[]
   kpiAgg?: KpiAgg
   kpiColumn?: string
   kpiNumerator?: string
@@ -55,8 +82,8 @@ export type BoardItem = {
   chartYColumn?: string
   /** Computed chart series (engine). */
   chartSeries?: ChartSeriesResult
-  /** Zero-loss badge for mini sheets (orphanRightRows on last join). */
-  lostRows?: number
+  /** Golden built from two Sources. */
+  joinReport?: JoinReport
 }
 
 export type Connector = {
@@ -75,7 +102,7 @@ export const APERCU_H = 200
 export const GOLDEN_APERCU_W = 420
 export const GOLDEN_APERCU_H = 230
 export const KPI_W = 280
-export const KPI_H = 200
+export const KPI_H = 220
 export const CHART_W = 320
 export const CHART_H = 240
 export const ZOOM_MIN = 0.25
@@ -102,7 +129,7 @@ export function goldenDims(view: SourceView, text: string) {
 }
 
 export function goldenChipLabel(item: BoardItem) {
-  if (item.joinStatus === 'no-key') return 'no join key'
+  if (item.joinStatus === 'no-key') return 'Aucune colonne commune'
   if (/feuille propre/i.test(item.text) || item.text.startsWith('Golden')) return item.text
   return `Feuille propre (Golden)`
 }
@@ -196,6 +223,38 @@ export function isSpreadsheetFileName(name: string) {
   return lower.endsWith('.csv') || lower.endsWith('.xlsx')
 }
 
+/** Why an arrow cannot be drawn, or null. `exceptId` is the arrow being moved. */
+export function connectorRefusal(
+  items: BoardItem[],
+  connectors: Connector[],
+  fromId: string,
+  toId: string,
+  exceptId?: string,
+): string | null {
+  if (fromId === toId) return 'Une flèche doit relier deux blocs différents'
+  const duplicate = connectors.some(
+    (c) => c.id !== exceptId && c.fromId === fromId && c.toId === toId,
+  )
+  if (duplicate) return 'Ces deux blocs sont déjà reliés'
+  const from = items.find((it) => it.id === fromId)
+  const to = items.find((it) => it.id === toId)
+  if (to?.type === 'golden' && from?.type !== 'source') {
+    return "Une Golden ne se remplit qu'à partir de Sources"
+  }
+  if (to?.type === 'kpi' || to?.type === 'chart') {
+    const others = connectors.filter((c) => c.id !== exceptId)
+    if (from && isSheet(from) && inboundSheets(toId, items, others).length > 0) {
+      return `Un ${to.type === 'kpi' ? 'KPI' : 'graphe'} ne lit qu'une seule feuille : joignez d'abord les Sources dans une Golden`
+    }
+  }
+  return null
+}
+
+function isSheet(item: BoardItem): boolean {
+  return item.type === 'golden' || item.type === 'source'
+}
+
+/** Sources feeding a Golden, each one once even if an old project holds a double arrow. */
 export function inboundSourceArrows(
   goldenId: string,
   items: BoardItem[],
@@ -206,23 +265,29 @@ export function inboundSourceArrows(
   for (const connector of connectors) {
     if (connector.toId !== goldenId) continue
     const from = byId.get(connector.fromId)
-    if (from?.type === 'source') inbound.push(from)
+    if (from?.type === 'source' && !inbound.includes(from)) inbound.push(from)
   }
   return inbound
 }
 
-export function inboundGolden(
-  kpiId: string,
+/**
+ * Sheets (Goldens or Sources) wired to a chart / KPI. Only the first one is read: older
+ * projects may hold several. Their KPIs only read Goldens, so a Golden comes first there.
+ */
+export function inboundSheets(
+  targetId: string,
   items: BoardItem[],
   connectors: Connector[],
-): BoardItem | undefined {
+): BoardItem[] {
   const byId = new Map(items.map((it) => [it.id, it]))
+  const sheets: BoardItem[] = []
   for (const connector of connectors) {
-    if (connector.toId !== kpiId) continue
+    if (connector.toId !== targetId) continue
     const from = byId.get(connector.fromId)
-    if (from?.type === 'golden') return from
+    if (from && isSheet(from) && !sheets.includes(from)) sheets.push(from)
   }
-  return undefined
+  if (byId.get(targetId)?.type !== 'kpi') return sheets
+  return [...sheets.filter((s) => s.type === 'golden'), ...sheets.filter((s) => s.type !== 'golden')]
 }
 
 /** Sheet (Golden or Source) feeding a chart / KPI. */
@@ -231,13 +296,7 @@ export function inboundSheet(
   items: BoardItem[],
   connectors: Connector[],
 ): BoardItem | undefined {
-  const byId = new Map(items.map((it) => [it.id, it]))
-  for (const connector of connectors) {
-    if (connector.toId !== targetId) continue
-    const from = byId.get(connector.fromId)
-    if (from?.type === 'golden' || from?.type === 'source') return from
-  }
-  return undefined
+  return inboundSheets(targetId, items, connectors)[0]
 }
 
 export function miniPreview(cells: string[][] | undefined, maxRows = MINI_PREVIEW_ROWS): string[][] {

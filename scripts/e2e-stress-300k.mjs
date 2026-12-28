@@ -69,6 +69,8 @@ try {
   await waitHttp(BASE)
   const browser = await chromium.launch({
     headless: true,
+    // e.g. msedge or chrome, when Playwright's own Chromium is not installed.
+    channel: process.env.E2E_BROWSER || undefined,
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
   })
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
